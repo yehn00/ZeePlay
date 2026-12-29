@@ -84,6 +84,14 @@
 在 CarPlay 任意界面 **三指下滑** 即可呼出 `3×4` 可滚动快捷面板，无需退出导航即可高频操控：
 
 <div align="center">
+  <img src="docs/images/quick-panel.png" alt="ZeePlay 极氪版 三指下滑 3×4 快捷面板实机视图" width="84%" />
+  <br />
+  <sub>Android 原生视图实际渲染效果 · 顶部手柄上滑收起 · 滚动不误触</sub>
+</div>
+
+<br />
+
+<div align="center">
 
 | 第一列 | 第二列 | 第三列 |
 | :---: | :---: | :---: |

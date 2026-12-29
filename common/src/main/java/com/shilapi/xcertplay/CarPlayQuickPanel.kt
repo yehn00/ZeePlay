@@ -205,7 +205,7 @@ internal object CarPlayQuickPanel {
             topRow.addView(iconView, LinearLayout.LayoutParams(dp(20), dp(20)))
             topRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
             topRow.addView(dotView, LinearLayout.LayoutParams(dp(5), dp(5)))
-            tile.addView(topRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+            tile.addView(topRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
             val titleView = TextView(activity).apply {
                 text = title
@@ -262,7 +262,7 @@ internal object CarPlayQuickPanel {
         var hudState = initialState.hudEnabled
         var blindSpotState = initialState.blindSpotEnabled
         val tileGap = dp(10)
-        val tileH = dp(82)
+        val tileH = dp(98)
 
         fun addTile(row: LinearLayout, view: View, isLast: Boolean) {
             row.addView(view, LinearLayout.LayoutParams(0, tileH, 1f).apply {
