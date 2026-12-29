@@ -2,7 +2,7 @@
 
 专为极氪车机（主测 **8295**，兼容 **8155**，支持**免 ADB 侧载**）打造的 CarPlay 接收端。
 
-基于 [iheeleme/ZeePlay](https://github.com/iheeleme/ZeePlay) 与 `xcertplay`（GPL-3.0）演进，自 **`v1.0.0`** 起独立维护版本号。
+基于 [iheeleme/ZeePlay](https://github.com/iheeleme/ZeePlay) 与 `xcertplay`（GPL-3.0）演进，自 **`v1.0.48`** 起独立维护版本号。
 
 ---
 
@@ -37,10 +37,10 @@
 
 ## 与上游 ZeePlay 的差异
 
-| 维度 | 上游 ZeePlay | ZeePlay 极氪版 (`1.0.0+`) |
+| 维度 | 上游 ZeePlay | ZeePlay 极氪版 (`1.0.48+`) |
 | --- | --- | --- |
 | 目标车机 | 通用 Android / BYD | 极氪 8295 主测，兼容 8155（免 ADB 侧载） |
-| 版本号 | 跟随上游 `0.2.xx` | 自 `1.0.0` 起独立维护 |
+| 版本号 | 跟随上游 `0.2.xx` | 自 `1.0.48` 起独立维护 |
 | CarPlay Ultra | 基础支持 | 实车打通车辆数据与空调控制 |
 | 声学引擎 | 基础音频输出 | 1–12 声道 10 段 EQ、7 套预设、SVC、5.1/7.1 上混 |
 | 界面与交互 | 通用设置页 | 极氪原厂风单色 UI + 三指 `3×4` 快捷面板 |
