@@ -149,7 +149,7 @@
 ./gradlew -Pdiplay.edition=zeekr -Pzeekr.obfuscate=true :mobile:assembleDebug
 ```
 
-> 默认包名：`com.shihab.diplay.hudtest`（兼容历史版本直接覆盖升级）。如需临时指定包名用于兼容性对比测试，可附加 `-Pzeekr.appId=<package.name>`。
+> 默认包名：`com.fce.onlinemedia`（极氪版默认包名，可与旧版 `com.shihab.diplay.hudtest` 共存；若此前安装过同包名其他签名的应用需先卸载）。如需临时指定包名，可附加 `-Pzeekr.appId=<package.name>`。
 
 ---
 
@@ -170,9 +170,9 @@ ZeePlay/
 ## ❓ 常见问题
 
 <details>
-<summary><b>Q1：从旧版本 0.2.xx 升级到 1.0.48 需要卸载吗？</b></summary>
+<summary><b>Q1：从旧版本（com.shihab.diplay.hudtest）升级到 1.0.48 需要卸载吗？</b></summary>
 
-不需要。`v1.0.48`（`versionCode = 148`）沿用同一包名与签名，直接覆盖安装即可无缝升级。
+`v1.0.48`（`versionCode = 148`）已永久切换默认包名为 `com.fce.onlinemedia`，与旧包名 `com.shihab.diplay.hudtest` **不会覆盖、可共存**（确认正常后可自行卸载旧版）。若车机上此前装过同包名但不同签名的其他应用，需先卸载后再安装。
 </details>
 
 <details>

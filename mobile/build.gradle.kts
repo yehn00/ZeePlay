@@ -23,7 +23,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = zeekrAppIdOverride ?: "com.shihab.diplay"
+        applicationId = zeekrAppIdOverride ?: if (edition == "zeekr") "com.fce.onlinemedia" else "com.shihab.diplay"
         minSdk = 24
         targetSdk = 37
         versionCode = if (edition == "zeekr") 148 else 41
@@ -62,7 +62,7 @@ android {
 
     buildTypes {
         debug {
-            applicationIdSuffix = if (zeekrAppIdOverride != null) "" else editionConfig.getValue("debugApplicationIdSuffix")
+            applicationIdSuffix = if (edition == "zeekr") "" else editionConfig.getValue("debugApplicationIdSuffix")
             versionNameSuffix = editionConfig.getValue("debugVersionNameSuffix")
             if (zeekrObfuscate) {
                 isDebuggable = false
@@ -78,7 +78,7 @@ android {
             // The mobile edition overlay links to the original icon, bypassing library PNG crunching.
             // Keep supplied ZeePlay artwork bytes and transparent RGB values intact.
             if (edition == "zeekr") isCrunchPngs = false
-            applicationIdSuffix = editionConfig.getValue("releaseApplicationIdSuffix")
+            applicationIdSuffix = if (edition == "zeekr") "" else editionConfig.getValue("releaseApplicationIdSuffix")
             optimization {
                 enable = false
             }
