@@ -29,20 +29,16 @@ internal class BufferedAudioStream(
     private val nanoTime: () -> Long = System::nanoTime,
     private val pause: (Long) -> Unit = { Thread.sleep(it) },
     private val expectedPeer: InetAddress = InetAddress.getLoopbackAddress(),
-    /** Experimental: sees every received frame body and what it opened to (null when it did not). */
-    private val probe: ((ByteArray, Frame?) -> Unit)? = null,
-    /** Experimental: runs once when the stream closes (the APAC probe's capture and player). */
-    private val onClose: (() -> Unit)? = null,
+    private val enhanced: EnhancedBufferedAudio? = null,
+    private val apapRequired: Boolean = false,
 ) : Closeable {
-    internal class Frame(val sequence: Int, val timestamp: Long, val rtp: ByteArray)
-
-    internal val sampleRate: Int get() = format.sampleRate
-
-    /**
-     * Whether the frames' timestamps are the low 32 bits of the APAP media time (the experimental APAC path, where
-     * [probe] is set), so a media time in SETRATE or FLUSHBUFFERED names a frame. Plain RTP keeps rtpTime only.
-     */
-    internal val mediaTimeline: Boolean get() = probe != null
+    internal class Frame(
+        val sequence: Int,
+        val timestamp: Long,
+        val rtp: ByteArray,
+        val samples: Int = 1024,
+        val format: AudioFormat? = null,
+    )
 
     private val id = AudioStreamId(format.payloadType, format.audioType)
     private val closed = AtomicBoolean(false)
@@ -60,12 +56,12 @@ internal class BufferedAudioStream(
     private val fed = ArrayDeque<Frame>()
     // Includes queued and not-yet-audible fed frames, bounded by both bytes and frame count.
     private var queuedBytes = 0L
+    private var queuedSamples = 0L
     private val maxBufferedFrames = (format.sampleRate * MAX_BUFFER_MILLIS / (SAMPLES_PER_FRAME * 1000)).toInt()
+    private val maxBufferedSamples = format.sampleRate * MAX_BUFFER_MILLIS / 1_000
     // Music that must be queued before the fill is paced, and the wall time one frame then costs.
-    private val pacedFillFloorFrames =
-        (format.sampleRate * PACED_FILL_FLOOR_MILLIS / (SAMPLES_PER_FRAME * 1000)).toInt()
-    private val pacedFrameMillis =
-        (SAMPLES_PER_FRAME * 1000L / (format.sampleRate.toLong() * FILL_RATE_MULTIPLE)).coerceAtLeast(1L)
+    private val pacedFillFloorSamples =
+        format.sampleRate * PACED_FILL_FLOOR_MILLIS / (SAMPLES_PER_FRAME * 1_000) * SAMPLES_PER_FRAME
 
     // Playback state, guarded by [lock].
     private var rate = 0
@@ -74,13 +70,11 @@ internal class BufferedAudioStream(
     // base per track, the sequence runs through the whole session, so it stays meaningful
     // across a track change. Null when no flush has named one.
     private var flushUntilSeq: Long? = null
-    // For the log of an early pause only.
-    private var startedAtNs: Long? = null
-    private var anchorPolls = 0
-    private var feedbacks = 0
     private var anchorRtp: Long? = null
     private var anchorNtp: BigInteger? = null
     private var feedStartTimestamp: Long? = null
+    private var outputFormat: AudioFormat? = null
+    private var outputStartTimestamp: Long? = null
     private var feedStartNs = 0L
     private var fedSamples = 0L
     private var outputGeneration = 0L
@@ -103,38 +97,20 @@ internal class BufferedAudioStream(
             server.close()
             log("Buffered audio: connected")
             val input = DataInputStream(socket.getInputStream().buffered())
+            val apap = apapRequired || enhanced != null && usesEnhancedFraming(input)
             var failures = 0
             var receivedBytes = 0L
             var windowStart = nanoTime()
-            // Experimental (APAC probe): the APAP packet format does not start with the 2-byte length; show its
-            // head and work out a length prefix that fits ([ApapFraming]).
-            val apap = if (probe != null) ApapFraming.detect(input, log) else null
             while (!closed.get()) {
-                val length: Int
-                val body: ByteArray
-                if (apap != null) {
-                    body = apap.next(input) ?: run { log("Buffered audio: APAP framing lost; closed"); close(); return }
-                    length = body.size + apap.prefixBytes
-                } else {
-                    length = input.readUnsignedShort()
-                    if (length < LENGTH_BYTES + RTP_HEADER + TAG_BYTES + NONCE_BYTES) {
-                        log("Buffered audio: invalid frame length $length; closed")
-                        close()
-                        return
-                    }
-                    body = ByteArray(length - LENGTH_BYTES)
-                    input.readFully(body)
-                }
-                val frame = if (apap != null) openApap(key, body) else open(key, body)
-                probe?.let { runCatching { it(body, frame) } }
+                val frame = if (apap) checkNotNull(enhanced).read(input) else readLegacyFrame(input)
                 if (frame == null) {
-                    if (failures++ < 3) log("Buffered audio: frame did not open (${body.size} bytes)")
+                    if (failures++ < 3) log("Buffered audio: invalid ${if (apap) "APAP" else "RTP"} frame dropped")
                     continue
                 }
-                receivedBytes += length
+                receivedBytes += frame.rtp.size
                 val now = nanoTime()
                 if (now - windowStart >= STATS_WINDOW_NS) {
-                    val queuedMillis = synchronized(lock) { queue.size * SAMPLES_PER_FRAME * 1000L / format.sampleRate }
+                    val queuedMillis = synchronized(lock) { queuedSamples * 1000L / format.sampleRate }
                     log("Buffered audio: queued ${queuedMillis / 1000} s, received " +
                         "${receivedBytes * 8 * 1_000_000L / ((now - windowStart) / 1000L) / 1000} kbit/s")
                     receivedBytes = 0
@@ -145,7 +121,8 @@ internal class BufferedAudioStream(
                 synchronized(lock) {
                     while (!closed.get() &&
                         !isStaleLocked(frame) &&
-                        (queuedBytes + frame.rtp.size > AUDIO_BUFFER_BYTES || queue.size + fed.size >= maxBufferedFrames)) {
+                        (queuedBytes + frame.rtp.size > AUDIO_BUFFER_BYTES || queue.size + fed.size >= maxBufferedFrames ||
+                            queuedSamples + frame.samples > maxBufferedSamples)) {
                         // TCP backpressure preserves music rather than dropping an arbitrary part
                         // of a track. Close, playback and flush all wake the bounded receiver.
                         lock.wait()
@@ -154,13 +131,14 @@ internal class BufferedAudioStream(
                     if (isStaleLocked(frame)) return@synchronized
                     queue.addLast(frame)
                     queuedBytes += frame.rtp.size
+                    queuedSamples += frame.samples
                     // The frontier has served its purpose: frames arrive in order over
                     // one TCP connection, so once a frame at or after it is queued,
                     // nothing older can follow. Clear it here, or the 16-bit compare
                     // flips after 32 768 frames (~11.7 min) and receive() silently
                     // drops the next ~11.7 min of audio.
                     val frontier = flushUntilSeq
-                    if (frontier != null && !seqBefore(frame.sequence, frontier)) flushUntilSeq = null
+                    if (frontier != null && !frameBefore(frame, frontier)) flushUntilSeq = null
                     lock.notifyAll()
                     // Past the floor, hold the intake near FILL_RATE_MULTIPLE times real time.
                     // Reading the remaining two minutes as fast as TCP allows is a multi-megabit
@@ -168,9 +146,9 @@ internal class BufferedAudioStream(
                     // Playback is anchored START_LATENCY_MILLIS after the first frame either way,
                     // so pacing the fill never delays the music, and a queue drained by playback
                     // or by a flush falls back below the floor and refills at full speed.
-                    pacing = queue.size + fed.size >= pacedFillFloorFrames
+                    pacing = queuedSamples >= pacedFillFloorSamples
                 }
-                if (pacing) pause(pacedFrameMillis)
+                if (pacing) pause((frame.samples * 1000L / (format.sampleRate * FILL_RATE_MULTIPLE)).coerceAtLeast(1L))
             }
         } catch (error: Exception) {
             if (!closed.get()) log("Buffered audio: connection ended (${error.javaClass.simpleName})")
@@ -178,6 +156,22 @@ internal class BufferedAudioStream(
             runCatching { accepted?.close() }
             synchronized(lock) { if (client === accepted) client = null }
         }
+    }
+
+    private fun usesEnhancedFraming(input: DataInputStream): Boolean {
+        input.mark(4)
+        val length = input.readInt()
+        input.reset()
+        return length in EnhancedBufferedAudio.RECORD_LENGTHS
+    }
+
+    private fun readLegacyFrame(input: DataInputStream): Frame? {
+        val length = input.readUnsignedShort()
+        if (length < LENGTH_BYTES + RTP_HEADER + TAG_BYTES + NONCE_BYTES) {
+            close()
+            throw java.io.IOException("Invalid buffered RTP frame length")
+        }
+        return open(key, ByteArray(length - LENGTH_BYTES).also(input::readFully))
     }
 
     private fun acceptPeer(): Socket? {
@@ -204,30 +198,51 @@ internal class BufferedAudioStream(
 
     /** Hands frames to the sink while playing, keeping about [LEAD_MILLIS] of audio ahead of real time. */
     private fun feed() {
+        var boundaryDeadlineNs = 0L
         try {
             while (!closed.get()) {
                 synchronized(lock) {
                     if (closed.get()) return
                     retireFedLocked()
-                    if (rate == 0 || queue.isEmpty() || leadMillisLocked() >= LEAD_MILLIS) {
+                    val next = queue.peekFirst()
+                    val formatBoundary = next != null && outputFormat != null &&
+                        outputFormat != (next.format ?: format)
+                    val now = if (formatBoundary) nanoTime() else 0L
+                    if (!formatBoundary) boundaryDeadlineNs = 0L
+                    else if (boundaryDeadlineNs == 0L) {
+                        boundaryDeadlineNs = now +
+                            (leadMillisLocked().coerceAtLeast(0L) + START_LATENCY_MILLIS + 250L) * 1_000_000L
+                    }
+                    // A format change closes the old renderer. Wait for its buffered audio's
+                    // scheduled playback boundary before handing the new format to the sink.
+                    if (rate == 0 || next == null || leadMillisLocked() >= LEAD_MILLIS ||
+                        (formatBoundary && fed.isNotEmpty() && now < boundaryDeadlineNs)) {
                         lock.wait(FEED_POLL_MILLIS)
                     } else {
                         queue.pollFirst()?.also { frame ->
                             fed.addLast(frame)
                             val generation = outputGeneration
+                            val frameFormat = frame.format ?: format
                             if (feedStartTimestamp == null) {
                                 feedStartTimestamp = frame.timestamp
                                 feedStartNs = nanoTime()
                                 fedSamples = 0
-                                sink.onAudioStarted(id, format, frame.timestamp.toInt())
+                            }
+                            if (outputFormat != frameFormat) {
+                                boundaryDeadlineNs = 0L
+                                if (outputFormat != null) sink.onAudioStopped(id)
+                                if (closed.get() || rate == 0 || generation != outputGeneration) return@synchronized
+                                outputFormat = frameFormat
+                                outputStartTimestamp = frame.timestamp
+                                sink.onAudioStarted(id, frameFormat, frame.timestamp.toInt())
                             }
                             // A sink may synchronously report state back to its owner. Respect a
                             // reentrant pause/flush/close just as a control call on another thread.
                             if (closed.get() || rate == 0 || generation != outputGeneration) return@synchronized
-                            fedSamples += SAMPLES_PER_FRAME
+                            fedSamples += frame.samples
                             // The same lock orders every sink callback against pause/flush/close.
                             // Otherwise a stale RTP callback can recreate a renderer after stop.
-                            sink.onAudioRtp(id, format, frame.rtp, frame.timestamp.toInt())
+                            sink.onAudioRtp(id, frameFormat, frame.rtp, frame.timestamp.toInt())
                         }
                     }
                 }
@@ -251,15 +266,6 @@ internal class BufferedAudioStream(
      */
     fun setRate(rtpTime: Long?, newRate: Int, nowNtp: BigInteger): Map<String, Any?>? = synchronized(lock) {
         if (closed.get()) return@synchronized null
-        // 21-22.12: right after a reconnect the iPhone paused 0.15-0.4 s after each start; what it saw until then.
-        val sinceStart = startedAtNs?.let { (nanoTime() - it) / 1_000_000L }
-        if (newRate == 0 && rate > 0 && sinceStart != null && sinceStart < EARLY_PAUSE_MILLIS) {
-            log("Buffered audio: paused by the iPhone $sinceStart ms after the start (queued=${queue.size} fed=${fed.size} " +
-                "output=${feedStartTimestamp != null} anchorPolls=$anchorPolls feedbacks=$feedbacks)")
-        }
-        startedAtNs = if (newRate > 0) nanoTime() else null
-        anchorPolls = 0
-        feedbacks = 0
         if (newRate > 0) {
             val start = rtpTime ?: positionLocked() ?: queue.peekFirst()?.timestamp
             restoreFedLocked()
@@ -288,12 +294,12 @@ internal class BufferedAudioStream(
      * unchanged when no [nowNtp] is given.
      */
     fun anchor(nowNtp: BigInteger? = null): Map<String, Any?>? = synchronized(lock) {
-        anchorPolls++
         val start = feedStartTimestamp
-        if (nowNtp != null && rate > 0 && start != null) {
+        val outputStart = outputStartTimestamp
+        if (nowNtp != null && rate > 0 && start != null && outputStart != null) {
             val played = runCatching { sink.audioPlayoutSample(id) }.getOrNull()
             if (played != null) {
-                val real = (start + played) and U32
+                val real = (outputStart + played) and U32
                 val wallMs = maxOf(0L, (nanoTime() - feedStartNs) / 1_000_000L - START_LATENCY_MILLIS)
                 val wall = (start + wallMs * format.sampleRate / 1000L) and U32
                 if (nanoTime() - lastAnchorLogNs > 3_000_000_000L) {
@@ -321,6 +327,7 @@ internal class BufferedAudioStream(
      */
     fun flush(untilTimestamp: Long?, untilSeq: Long? = null) = synchronized(lock) {
         if (closed.get()) return@synchronized
+        enhanced?.reset()
         restoreFedLocked()
         if (untilSeq != null) {
             dropBeforeSeqLocked(untilSeq)
@@ -337,9 +344,11 @@ internal class BufferedAudioStream(
         lock.notifyAll()
     }
 
+    fun setMagicCookie(id: Long, data: ByteArray): Boolean =
+        !closed.get() && enhanced?.setMagicCookie(id, data) == true
+
     /** The /feedback entry for this stream: the sample playing now on the session clock. */
     fun feedback(nowNtp: BigInteger, connectionId: Any?): Map<String, Any?> = synchronized(lock) {
-        feedbacks++
         linkedMapOf<String, Any?>(
             "type" to format.payloadType,
             "sampleRate" to format.sampleRate,
@@ -358,7 +367,8 @@ internal class BufferedAudioStream(
             // Prefer the renderer's real AudioTrack playout; fall back to the wall-clock estimate
             // only before the head position is available.
             val played = runCatching { sink.audioPlayoutSample(id) }.getOrNull()
-            if (played != null) return (start + played) and U32
+            val outputStart = outputStartTimestamp
+            if (played != null && outputStart != null) return (outputStart + played) and U32
             val playedMillis = maxOf(0L, (nanoTime() - feedStartNs) / 1_000_000L - START_LATENCY_MILLIS)
             return (start + playedMillis * format.sampleRate / 1000L) and U32
         }
@@ -374,15 +384,15 @@ internal class BufferedAudioStream(
     private fun dropBeforeLocked(timestamp: Long) {
         flushUntil = timestamp
         while (queue.peekFirst()?.let { before(it.timestamp, timestamp) } == true) {
-            queuedBytes -= queue.pollFirst()!!.rtp.size
+            forgetFrame(queue.removeFirst())
         }
         lock.notifyAll()
     }
 
     private fun dropBeforeSeqLocked(untilSeq: Long) {
         flushUntilSeq = untilSeq
-        while (queue.peekFirst()?.let { seqBefore(it.sequence, untilSeq) } == true) {
-            queuedBytes -= queue.pollFirst()!!.rtp.size
+        while (queue.peekFirst()?.let { frameBefore(it, untilSeq) } == true) {
+            forgetFrame(queue.removeFirst())
         }
         lock.notifyAll()
     }
@@ -393,18 +403,22 @@ internal class BufferedAudioStream(
      * not name a sequence, and it cannot be trusted across a track change (see [flush]).
      */
     private fun isStaleLocked(frame: Frame): Boolean {
-        flushUntilSeq?.let { return seqBefore(frame.sequence, it) }
+        flushUntilSeq?.let { return frameBefore(frame, it) }
         flushUntil?.let { return before(frame.timestamp, it) }
         return false
     }
 
+    private fun frameBefore(frame: Frame, untilSeq: Long): Boolean =
+        if (frame.format == null) seqBefore(frame.sequence, untilSeq)
+        else ((untilSeq - frame.sequence) and 0xff_ffffL) in 1..0x7f_ffffL
+
     private fun retireFedLocked() {
         val position = positionLocked() ?: return
         while (fed.peekFirst()?.let { frame ->
-            val end = (frame.timestamp + SAMPLES_PER_FRAME) and U32
+            val end = (frame.timestamp + frame.samples) and U32
             end == position || before(end, position)
         } == true) {
-            queuedBytes -= fed.removeFirst().rtp.size
+            forgetFrame(fed.removeFirst())
         }
         lock.notifyAll()
     }
@@ -413,9 +427,16 @@ internal class BufferedAudioStream(
         while (fed.isNotEmpty()) queue.addFirst(fed.removeLast())
     }
 
+    private fun forgetFrame(frame: Frame) {
+        queuedBytes -= frame.rtp.size
+        queuedSamples -= frame.samples
+    }
+
     /** Stops what the sink still holds, so a pause or a track change is heard at once. */
     private fun restartOutputLocked() {
         outputGeneration++
+        outputFormat = null
+        outputStartTimestamp = null
         if (feedStartTimestamp != null) runCatching { sink.onAudioStopped(id) }
             .onFailure { log("Buffered audio: output cleanup failed (${it.javaClass.simpleName})") }
         feedStartTimestamp = null
@@ -423,10 +444,7 @@ internal class BufferedAudioStream(
     }
 
     override fun close() {
-        if (!closed.getAndSet(true)) {
-            log("Buffered audio: closed")
-            onClose?.let { runCatching { it() } }
-        }
+        closed.set(true)
         runCatching { server.close() }
         synchronized(lock) {
             // A second external closer must wait for the first one's sink cleanup, rather
@@ -439,8 +457,10 @@ internal class BufferedAudioStream(
                 queue.clear()
                 fed.clear()
                 queuedBytes = 0
+                queuedSamples = 0
                 rate = 0
                 restartOutputLocked()
+                enhanced?.close()
             } finally {
                 outputCleanupComplete = true
                 lock.notifyAll()
@@ -462,12 +482,10 @@ internal class BufferedAudioStream(
         /** About when the first fed sample is heard: the media renderer's start level and the decoder. */
         internal const val START_LATENCY_MILLIS = 400L
         private const val FEED_POLL_MILLIS = 20L
-        private const val EARLY_PAUSE_MILLIS = 1_000L
         private const val STATS_WINDOW_NS = 10_000_000_000L
         private const val SAMPLES_PER_FRAME = 1024L
         private const val LENGTH_BYTES = 2
         private const val RTP_HEADER = 12
-        private const val APAP_HEADER = 15
         private const val NONCE_BYTES = 8
         private const val TAG_BYTES = 16
         private const val U32 = 0xffff_ffffL
@@ -493,31 +511,6 @@ internal class BufferedAudioStream(
         }
 
         /**
-         * Experimental (APAC probe), a hypothesis checked against the stream: an APAP packet is a 15-byte header
-         * (BE64 media time, BE32 timescale, BE24 sequence), then ChaCha20-Poly1305 ciphertext and tag under the
-         * stream key, then an 8-byte nonce. The associated data is tried as header[4..12], then header[0..12].
-         * The frame gets a synthetic 12-byte RTP header (sequence, low 32 bits of the media time) in front of the
-         * plaintext, so everything after this treats it like an AAC frame. Null when it does not open.
-         */
-        internal fun openApap(key: ByteArray, body: ByteArray): Frame? {
-            if (body.size < APAP_HEADER + TAG_BYTES + NONCE_BYTES) return null
-            val sealedEnd = body.size - NONCE_BYTES
-            val nonce = ByteArray(12).also { body.copyInto(it, 4, sealedEnd, body.size) }
-            val sealed = body.copyOfRange(APAP_HEADER, sealedEnd)
-            val payload = runCatching { AirPlayCrypto.chachaOpen(key, nonce, sealed, body.copyOfRange(4, 12)) }.getOrNull()
-                ?: runCatching { AirPlayCrypto.chachaOpen(key, nonce, sealed, body.copyOfRange(0, 12)) }.getOrNull()
-                ?: return null
-            val sequence = ((body[12].toInt() and 0xff) shl 16) or ((body[13].toInt() and 0xff) shl 8) or (body[14].toInt() and 0xff)
-            val timestamp = u32(body, 4)
-            val rtp = ByteArray(RTP_HEADER).also {
-                it[0] = 0x80.toByte(); it[1] = 0x60
-                it[2] = (sequence shr 8).toByte(); it[3] = sequence.toByte()
-                body.copyInto(it, 4, 4, 8)
-            }
-            return Frame(sequence and 0xffff, timestamp, rtp + payload)
-        }
-
-        /**
          * The anchor plist: RTP sample [rtp] plays at [ntp] (NTP64 on the session's timing clock). The
          * iPhone reads networkTimeSecs on the 1970 epoch and networkTimeFrac as a 64-bit fraction.
          */
@@ -530,16 +523,6 @@ internal class BufferedAudioStream(
 
         internal fun millisToNtp(millis: Long): BigInteger =
             BigInteger.valueOf(millis).shiftLeft(32).divide(BigInteger.valueOf(1000))
-
-        /** A media time ([value] in [scale] units per second) as a 32-bit RTP timestamp at [sampleRate]; null without one. */
-        internal fun mediaTimeToRtp(value: Any?, scale: Any?, sampleRate: Int): Long? {
-            val v = (value as? Number)?.toLong() ?: return null
-            val s = (scale as? Number)?.toLong()?.takeIf { it > 0 } ?: return null
-            val samples = if (s == sampleRate.toLong()) v
-                else BigInteger.valueOf(v).multiply(BigInteger.valueOf(sampleRate.toLong()))
-                    .divide(BigInteger.valueOf(s)).toLong()
-            return samples and U32
-        }
 
         /** Whether RTP timestamp [a] comes before [b], across the 32-bit wrap. */
         internal fun before(a: Long, b: Long): Boolean = ((a - b) and U32) >= 0x8000_0000L

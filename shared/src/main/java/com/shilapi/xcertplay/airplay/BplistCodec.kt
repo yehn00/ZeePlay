@@ -4,35 +4,13 @@ package com.shilapi.xcertplay.airplay
  * Minimal Apple binary property list (bplist00) codec for the CarPlay control channel.
  *
  * It covers the subset the stack emits and reads: dictionaries, arrays, ASCII and UTF-16
- * strings, raw data, non-negative integers up to 128 bits, 32/64-bit reals, and booleans. Dictionary keys are
+ * strings, raw data, non-negative integers, 32/64-bit reals, and booleans. Dictionary keys are
  * serialized in insertion order, matching the reference implementation this stack targets.
  */
 object BplistCodec {
     private val magic = "bplist00".toByteArray(Charsets.US_ASCII)
 
-    fun decode(bytes: ByteArray): Any? = decode(bytes, MAX_PAYLOAD_BYTES)
-
-    /** Only for a negotiated video resource on the authenticated control channel. */
-    internal fun decodeVideoResource(bytes: ByteArray): Any? {
-        require(bytes.size <= VideoInCar.MAX_RESOURCE_COMMAND_BYTES) { "bplist: video response too large" }
-        return decode(bytes, minOf(bytes.size.toLong() + 64 * 1024, VideoInCar.MAX_RESOURCE_COMMAND_BYTES.toLong()))
-    }
-
-    private fun decode(bytes: ByteArray, maxPayloadBytes: Long): Any? {
-        val allowance = bytes.size.toLong() * WORK_PER_BYTE + WORK_BASE
-        return decodeInput(Input(bytes), Limits(minOf(allowance, MAX_READS), minOf(allowance, maxPayloadBytes)))
-    }
-
-    /** Two nested plists share the original wire bytes and one metadata/work budget. */
-    internal fun decodeVideoResourceView(bytes: ByteArray): Any? {
-        require(bytes.size <= VideoInCar.MAX_RESOURCE_COMMAND_BYTES) { "bplist: video response too large" }
-        return decodeInput(Input(bytes), Limits(MAX_READS, 64 * 1024, true))
-    }
-
-    internal fun decodeVideoResourceView(data: DataSlice): Any? =
-        decodeInput(Input(data.source, data.offset, data.size), data.limits)
-
-    private fun decodeInput(bytes: Input, limits: Limits): Any? {
+    fun decode(bytes: ByteArray): Any? {
         require(bytes.size >= 40) { "bplist: too short" }
         require(bytes.copyOfRange(0, magic.size).contentEquals(magic)) { "bplist: bad magic" }
 
@@ -45,14 +23,9 @@ object BplistCodec {
         val offsetTable = readBigEndianLong(bytes, (trailer + 24).toLong(), 8)
         // The peer chooses these numbers. Each object is at least one byte of the data, so no count above its length is real.
         require(declaredObjects in 1..trailer.toLong() && topObject in 0 until declaredObjects) { "bplist: bad object count" }
-        require(declaredObjects <= MAX_READS) { "bplist: too many object offsets" }
         require(offsetTable in magic.size.toLong()..trailer.toLong() &&
             offsetTable + declaredObjects * offsetSize <= trailer) { "bplist: bad offset table" }
         val numObjects = declaredObjects.toInt()
-        if (limits.dataViews) {
-            limits.offsetEntries -= declaredObjects
-            require(limits.offsetEntries >= 0) { "bplist: nested offset budget exceeded" }
-        }
 
         val offsets = LongArray(numObjects)
         for (index in offsets.indices) {
@@ -62,6 +35,8 @@ object BplistCodec {
         }
         // Each object read in a plain tree uses at least one reference byte, so reads rarely exceed the size. The caps
         // keep the memory of the result bounded however large the body is.
+        val allowance = bytes.size.toLong() * WORK_PER_BYTE + WORK_BASE
+        val limits = Limits(minOf(allowance, MAX_READS), minOf(allowance, MAX_PAYLOAD_BYTES))
         return readObject(bytes, offsets, refSize, topObject.toInt(), 0, limits)
     }
 
@@ -75,7 +50,7 @@ object BplistCodec {
                 is Boolean -> nodes[index] = Leaf(byteArrayOf(if (value) 0x09 else 0x08))
                 is java.math.BigInteger -> {
                     require(value.signum() >= 0) { "bplist: negative integers are not supported" }
-                    require(value.bitLength() <= 128) { "bplist: integer exceeds 128 bits" }
+                    require(value.bitLength() <= 64) { "bplist: integer exceeds 64 bits" }
                     nodes[index] = Leaf(encodeUnsignedInt(value))
                 }
                 is Byte, is Short, is Int, is Long -> {
@@ -146,7 +121,7 @@ object BplistCodec {
         return concatBytes(*parts.toTypedArray())
     }
 
-    private fun readObject(bytes: Input, offsets: LongArray, refSize: Int, index: Int, depth: Int, limits: Limits): Any? {
+    private fun readObject(bytes: ByteArray, offsets: LongArray, refSize: Int, index: Int, depth: Int, limits: Limits): Any? {
         require(depth <= MAX_DEPTH) { "bplist: nested too deep" }
         require(--limits.reads >= 0) { "bplist: expands to more objects than its size allows" }
         require(index in offsets.indices) { "bplist: reference out of range" }
@@ -157,10 +132,7 @@ object BplistCodec {
         position++
 
         fun readCount(): Int {
-            if (nibble != 0x0f) {
-                require(nibble <= bytes.size - position) { "bplist: count larger than the data" }
-                return nibble
-            }
+            if (nibble != 0x0f) return nibble
             val sizeMarker = bytes[position].toInt() and 0xff
             position++
             val intBytes = 1 shl (sizeMarker and 0x0f)
@@ -180,9 +152,9 @@ object BplistCodec {
                 else -> throw IllegalArgumentException("bplist: unsupported primitive 0x0$nibble")
             }
             0x1 -> {
-                require(nibble <= 4) { "bplist: integer wider than 16 bytes" }
+                require(nibble <= 3) { "bplist: integer wider than 8 bytes" }
                 val size = 1 shl nibble
-                if (size == 16) readInt128(bytes, position.toLong()) else readBigEndianLong(bytes, position.toLong(), size)
+                readBigEndianLong(bytes, position.toLong(), size)
             }
             0x2 -> {
                 val size = 1 shl nibble
@@ -198,11 +170,8 @@ object BplistCodec {
             )
             0x4 -> {
                 val count = readCount()
-                if (limits.dataViews) DataSlice(bytes.source, bytes.offset + position, count, limits)
-                else {
-                    charge(limits, count.toLong())
-                    bytes.copyOfRange(position, position + count)
-                }
+                charge(limits, count.toLong())
+                bytes.copyOfRange(position, position + count)
             }
             // UID (keyed archives): its integer value.
             0x8 -> {
@@ -212,13 +181,13 @@ object BplistCodec {
             0x5 -> {
                 val count = readCount()
                 charge(limits, count.toLong())
-                bytes.string(position, count, Charsets.US_ASCII)
+                String(bytes, position, count, Charsets.US_ASCII)
             }
             0x6 -> {
                 val count = readCount()
                 require(count.toLong() * 2 <= bytes.size - position) { "bplist: string longer than the data" }
                 charge(limits, count.toLong() * 2)
-                bytes.string(position, count * 2, Charsets.UTF_16BE)
+                String(bytes, position, count * 2, Charsets.UTF_16BE)
             }
             0xa, 0xc -> {
                 val count = readCount()
@@ -233,7 +202,6 @@ object BplistCodec {
             }
             0xd -> {
                 val count = readCount()
-                require(count.toLong() * 2 <= limits.reads) { "bplist: too many dictionary entries" }
                 require(count.toLong() * 2 * refSize <= bytes.size - position) { "bplist: dictionary larger than the data" }
                 // Not `count`: a plist that refers to itself would allocate that much at every level before the depth limit.
                 val dict = LinkedHashMap<String, Any?>(minOf(count, INITIAL_CAPACITY))
@@ -277,22 +245,19 @@ object BplistCodec {
 
     private fun encodeUnsignedInt(number: java.math.BigInteger): ByteArray {
         val size = when {
-            number.bitLength() > 64 -> 16
             number.bitLength() > 32 -> 8
             number.bitLength() > 16 -> 4
             number.bitLength() > 8 -> 2
             else -> 1
         }
         val log = when (size) {
-            16 -> 4
             8 -> 3
             4 -> 2
             2 -> 1
             else -> 0
         }
-        // toByteArray() is signed: it may carry one leading zero byte, or be shorter than the field.
-        val raw = number.toByteArray().takeLast(size).toByteArray()
-        return byteArrayOf((0x10 or log).toByte()) + ByteArray(size - raw.size) + raw
+        val raw = number.toByteArray()
+        return byteArrayOf((0x10 or log).toByte()) + raw.copyOfRange(raw.size - size, raw.size)
     }
 
     private fun marker(type: Int, count: Int): ByteArray {
@@ -331,7 +296,7 @@ object BplistCodec {
         }
     }
 
-    private fun readReference(bytes: Input, offset: Long, size: Int): Int {
+    private fun readReference(bytes: ByteArray, offset: Long, size: Int): Int {
         val reference = readBigEndianLong(bytes, offset, size)
         require(reference in 0..Int.MAX_VALUE.toLong()) { "bplist: reference out of range" }
         return reference.toInt()
@@ -340,27 +305,12 @@ object BplistCodec {
     /** Payload that is copied on every read of an object costs as much of the budget as it is long. */
     private fun charge(limits: Limits, size: Long) {
         // A short string costs one read like any object. Equal keys are stored once, so dictionaries read them often.
-        if (!limits.dataViews && size <= SMALL_PAYLOAD_BYTES) return
+        if (size <= SMALL_PAYLOAD_BYTES) return
         limits.payload -= size
         require(limits.payload >= 0) { "bplist: shared data is read more often than its size allows" }
     }
 
-    /**
-     * A 16-byte integer (marker 0x14), as wide format bitfields need. It comes back as a Long when it fits in one,
-     * so callers that read ordinary numbers see no difference; wider values come back as a non-negative BigInteger.
-     */
-    private fun readInt128(bytes: Input, offset: Long): Any {
-        require(offset >= 0 && offset + 16 <= bytes.size) { "bplist: value runs past the data" }
-        val high = readBigEndianLong(bytes, offset, 8)
-        val low = readBigEndianLong(bytes, offset + 8, 8)
-        if (high == 0L && low >= 0) return low
-        val raw = ByteArray(17)
-        writeBigEndian(raw, 1, high, 8)
-        writeBigEndian(raw, 9, low, 8)
-        return java.math.BigInteger(raw)
-    }
-
-    private fun readBigEndianLong(bytes: Input, offset: Long, size: Int): Long {
+    private fun readBigEndianLong(bytes: ByteArray, offset: Long, size: Int): Long {
         require(offset >= 0 && offset + size <= bytes.size) { "bplist: value runs past the data" }
         var value = 0L
         var base = offset.toInt()
@@ -370,33 +320,7 @@ object BplistCodec {
         return value
     }
 
-    internal class Limits(var reads: Long, var payload: Long, val dataViews: Boolean = false,
-        var offsetEntries: Long = MAX_READS)
-
-    internal class DataSlice internal constructor(val source: ByteArray, val offset: Int, val size: Int,
-        internal val limits: Limits) {
-        init { require(offset >= 0 && size >= 0 && offset <= source.size - size) }
-        fun copySmallBytes(): ByteArray {
-            require(size <= 256 * 1024) { "bplist: large data must be spooled without copying" }
-            return source.copyOfRange(offset, offset + size)
-        }
-    }
-
-    private class Input(val source: ByteArray, val offset: Int = 0, val size: Int = source.size - offset) {
-        init { require(offset >= 0 && size >= 0 && offset <= source.size - size) }
-        operator fun get(index: Int): Byte {
-            require(index in 0 until size) { "bplist: index outside input" }
-            return source[offset + index]
-        }
-        fun copyOfRange(from: Int, to: Int): ByteArray {
-            require(from >= 0 && to >= from && to <= size)
-            return source.copyOfRange(offset + from, offset + to)
-        }
-        fun string(start: Int, length: Int, charset: java.nio.charset.Charset): String {
-            require(start >= 0 && length >= 0 && start <= size - length)
-            return String(source, offset + start, length, charset)
-        }
-    }
+    private class Limits(var reads: Long, var payload: Long)
 
     private sealed class Node
     private class Leaf(val body: ByteArray) : Node()

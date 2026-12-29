@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -21,6 +22,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowAlertDialog
 import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
@@ -53,6 +55,17 @@ class ZeekrSettingsUiTest {
         assertFalse(results.any { it.title == screen.getString(R.string.wheel_joystick) })
     }
 
+    @Test fun aboutKeepsCreditsWithManualUpdateCheckAndNoBackgroundToggle() {
+        val screen = open()
+        val content = LinearLayout(screen)
+        ReflectionHelpers.callInstanceMethod<Unit>(screen, "about",
+            ReflectionHelpers.ClassParameter.from(LinearLayout::class.java, content))
+        val labels = children(content).filterIsInstance<TextView>().map { it.text.toString() }.toSet()
+        assertTrue(screen.getString(R.string.about_zeekr_adaptation_credit) in labels)
+        assertTrue(screen.getString(R.string.update_check) in labels)
+        assertFalse(screen.getString(R.string.settings_background_update_checks) in labels)
+    }
+
     @Test fun setupUsesZeekrInsteadOfDilinkProfiles() {
         val screen = open()
         for (method in listOf("setupCarStep", "setupFeaturesStep")) {
@@ -71,18 +84,46 @@ class ZeekrSettingsUiTest {
         ReflectionHelpers.callInstanceMethod<Unit>(screen, "zeekrInteractionControls",
             ReflectionHelpers.ClassParameter.from(LinearLayout::class.java, card))
         val controls = children(card).filterIsInstance<Switch>().toList()
-        // Media center, auto-select, playback controls, cluster map, cluster map like the stock navigation, HUD,
-        // car Bluetooth pause, HUD map darkening: on by default in the Zeekr edition. Off: the experimental
-        // Bluetooth-phone microphone.
-        assertEquals(9, controls.size)
-        val off = listOf(R.string.settings_zeekr_hfp_mic).map(screen::getString).sorted()
-        assertEquals(off, controls.filterNot { it.isChecked }.map { it.contentDescription.toString() }.sorted())
-        val media = listOf(R.string.settings_zeekr_media, R.string.settings_zeekr_auto_select, R.string.settings_zeekr_controls)
-            .map(screen::getString)
-        controls.filter { it.contentDescription in media }.also { assertEquals(3, it.size) }.forEach { it.isChecked = false }
+        fun control(label: Int) = controls.single { it.contentDescription == screen.getString(label) }
+        val lyrics = control(R.string.settings_zeekr_lyrics)
+        assertTrue(lyrics.isChecked)
+        lyrics.isChecked = true
+        assertTrue(ZeekrInteractionSettings.lyricsEnabled(screen))
+        for (label in listOf(R.string.settings_zeekr_media, R.string.settings_zeekr_auto_select, R.string.settings_zeekr_controls)) {
+            val toggle = control(label)
+            assertTrue(toggle.isChecked)
+            toggle.isChecked = false
+        }
         assertFalse(ZeekrInteractionSettings.mediaEnabled(screen))
         assertFalse(ZeekrInteractionSettings.autoSelect(screen))
         assertFalse(ZeekrInteractionSettings.controlsEnabled(screen))
+    }
+
+    @Test fun compactHudEditorSavesOnlyTheMovedElementAndCancelKeepsTheSavedLayout() {
+        val screen = open()
+        ZeekrHudSettings.setTilePositions(screen, null)
+        fun moveArrow() = run {
+            ReflectionHelpers.callInstanceMethod<Unit>(screen, "editZeekrHudTile")
+            val dialog = requireNotNull(ShadowAlertDialog.getLatestAlertDialog())
+            val preview = children(dialog.window!!.decorView).filterIsInstance<HudTurnTileView>().single()
+            preview.layout(0, 0, 200, 200)
+            for ((action, x) in listOf(MotionEvent.ACTION_DOWN to 100f, MotionEvent.ACTION_MOVE to 120f,
+                MotionEvent.ACTION_UP to 120f)) {
+                val event = MotionEvent.obtain(0L, 0L, action, x, 62f, 0)
+                try { assertTrue(preview.onTouchEvent(event)) } finally { event.recycle() }
+            }
+            dialog
+        }
+        try {
+            moveArrow().getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(ZeekrHudSettings.tilePositions(screen))
+            moveArrow().getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val saved = requireNotNull(ZeekrHudSettings.tilePositions(screen))
+            assertEquals(.60f, saved[0].x, .001f)
+            assertEquals(.50f, saved[1].x, .001f)
+        } finally { ZeekrHudSettings.setTilePositions(screen, null) }
     }
 
     @Test @Config(qualifiers = "zh-rCN-w1600dp-h1000dp-mdpi")
@@ -112,7 +153,7 @@ class ZeekrSettingsUiTest {
     private fun capture(name: String, fontScale: Float = 1.3f) {
         RuntimeEnvironment.setFontScale(fontScale)
         val screen = open()
-        for (category in listOf(SettingsCategory.OVERVIEW, SettingsCategory.VEHICLE, SettingsCategory.ADVANCED)) {
+        for (category in listOf(SettingsCategory.OVERVIEW, SettingsCategory.VEHICLE, SettingsCategory.DIAGNOSTICS, SettingsCategory.ADVANCED)) {
             ReflectionHelpers.callInstanceMethod<Unit>(screen, "openSettingsCategory",
                 ReflectionHelpers.ClassParameter.from(SettingsCategory::class.java, category))
             val root = screen.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)

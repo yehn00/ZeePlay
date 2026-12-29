@@ -15,6 +15,13 @@ class ZeekrDisplaysTest {
         assertTrue(ZeekrDisplays.isHud(576, 1024))
     }
 
+    @Test fun olderZeekrOutputsRequireTheMatchingDisplayIdentity() {
+        assertTrue(ZeekrDisplays.isHdmiHud(800, 478, "HDMI Screen"))
+        assertFalse(ZeekrDisplays.isHdmiHud(800, 480, "Passenger Display"))
+        assertTrue(ZeekrDisplays.isLegacyCluster(1920, 480, "ZK 仪表屏"))
+        assertFalse(ZeekrDisplays.isLegacyCluster(1920, 480, "HDMI Screen"))
+    }
+
     @Test fun centerMatches() {
         assertTrue(ZeekrDisplays.isCenter(2560, 1600))
     }

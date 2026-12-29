@@ -50,7 +50,14 @@ class CallMediaOutputTest {
 
     @Test fun theOptionPlaysTheCallLikeMusicWithoutCallMode() {
         start(mediaOutput = true)
-
+        if (com.shilapi.xcertplay.SharedEdition.ZEEKR) {
+            // Zeekr: its calls play on the Phone Bus either way and the 001 firmware only tunes the
+            // voice-communication path, so the media-output option never applies there.
+            assertEquals(AudioManager.MODE_IN_COMMUNICATION, manager.mode)
+            assertTrue(log(), diagnostics.any { it.startsWith("Microphone: start type=telephony source=VOICE_COMMUNICATION ") })
+            assertEquals(AudioChannel.PHONE, callChannel())
+            return
+        }
         assertEquals(AudioManager.MODE_NORMAL, manager.mode)
         assertTrue(log(), diagnostics.none { it.startsWith("Audio: mode entered communication") })
         assertTrue(log(), diagnostics.any { it.startsWith("Microphone: start type=telephony source=MIC ") })
@@ -70,12 +77,8 @@ class CallMediaOutputTest {
         val withOption = playCall(mediaOutput = true)
         val withoutOption = playCall(mediaOutput = false)
 
-        // "CALL", because a saved report drops every line with "PHONE " in it (#1451).
-        val focus = "Audio: focus requested channel=CALL gain=${AudioManager.AUDIOFOCUS_GAIN_TRANSIENT} "
-        for (lines in listOf(withOption, withoutOption)) {
-            assertTrue(lines.joinToString("\n"), lines.any { it.startsWith(focus) })
-            assertTrue(lines.joinToString("\n"), lines.none { it.contains("PHONE ") })
-        }
+        val focus = "Audio: focus requested channel=PHONE gain=${AudioManager.AUDIOFOCUS_GAIN_TRANSIENT} "
+        assertTrue(withOption.joinToString("\n"), withOption.any { it.startsWith(focus) })
         assertEquals(startMs(withoutOption), startMs(withOption))
     }
 
@@ -101,7 +104,7 @@ class CallMediaOutputTest {
 
     private fun start(mediaOutput: Boolean) {
         sink = AndroidMediaSink(context = context, onAudioDiagnostic = diagnostics::add, callMediaOutput = { mediaOutput })
-        sink!!.startMicrophoneAndWait(telephony, MicrophoneConfig(
+        sink!!.onMicrophoneStarted(telephony, MicrophoneConfig(
             audioType = "telephony",
             sampleRate = 16_000,
             channels = 1,

@@ -13,5 +13,4 @@
     <locale android:name="tr" />
     <locale android:name="vi" />
     <locale android:name="fr" />
-    <locale android:name="pt-BR" />
 </locale-config>

@@ -2,6 +2,7 @@ package com.shilapi.xcertplay.backup
 
 import android.content.Context
 import android.content.SharedPreferences.Editor
+import com.shilapi.xcertplay.AirPlayPersistence
 import com.shilapi.xcertplay.CarPlayPicture
 import org.json.JSONArray
 import org.json.JSONObject
@@ -31,26 +32,20 @@ object SettingsBackupCodec {
         "manual_hotspot_band", "manual_hotspot_channel", "manual_hotspot_security", "app_appearance",
         "ambient_lux_threshold", "display_fps", "media_buffer_ms", "wired_media_buffer_ms", "main_buffered_audio",
         "ambient_delay_seconds",
-        "speech_without_8_16_khz", "car_bluetooth_audio", "car_bluetooth_music_focus", "car_music_link_drop",
-        "call_echo_cancellation", "call_voice_filter",
+        "speech_without_8_16_khz", "spatial_audio", "car_bluetooth_audio", "car_music_link_drop", "call_echo_cancellation", "call_voice_filter",
         "call_speakerphone", "call_media_output",
         "smooth_video", "direct_video_output", "low_latency_decoder", "mtk_decoder_tuning", "fps_counter",
-        "video_lifecycle_guard",
-        // With the values it saved: the three settings it changes travel too, and only the switch undoes them.
-        "weak_device_mode", "weak_device_prev_display_scale_percent", "weak_device_prev_direct_video_output",
-        "weak_device_prev_wireless_music_buffer_millis",
+        "pixel_budget_tier",
         "adb_cluster_activity_enabled", "platform21_cluster_enabled", "center_map_overlay", "center_map_auto_hide",
         "center_map_follows_dashboard", "settings_gesture_fingers", "display_width_physical_mm",
         "display_physical_size_basis", "right_hand_drive", "hide_top_bar", "hide_bottom_bar",
         "temporary_system_bars",
         "harman_fullscreen", "carplay_same_task", "safe_area_draw_outside", "main_display_disable_safe_area",
-        "declare_automatic_appearance", "display_appearance_updates",
+        "declare_automatic_appearance",
         "black_corner_radius_dp", "fit_screen_shape",
         "adapt_pip_resolution", "auto_start_on_boot", "bt_suspend_during_carplay", "hide_byd_call_popup",
-        "bluetooth_auto_on",
         "launcher_bubble", "launcher_bubble_size",
         "bt_suspend_delay_seconds", "location_reporting_enabled", "external_controller", "usb_charging_current",
-        "limit_control_connections",
     )
 
     /** Families of layout settings with many keys and nothing sensitive in them. */
@@ -66,20 +61,17 @@ object SettingsBackupCodec {
         "advanced_audio_channel_mapping", "audio_focus_enabled", "audio_focus_auto_yield",
         "navigation_prompt_audio_focus", "disable_media_key_audio_focus",
         "wireless_enabled", "wifi_direct_scan_pause", "main_buffered_audio",
-        "speech_without_8_16_khz", "car_bluetooth_audio", "car_bluetooth_music_focus", "car_music_link_drop",
-        "call_echo_cancellation", "call_voice_filter", "call_speakerphone", "call_media_output",
+        "speech_without_8_16_khz", "spatial_audio", "car_bluetooth_audio", "car_music_link_drop", "call_echo_cancellation",
+        "call_voice_filter", "call_speakerphone", "call_media_output",
         "smooth_video", "direct_video_output", "low_latency_decoder", "mtk_decoder_tuning", "fps_counter",
-        "video_lifecycle_guard",
-        "weak_device_mode", "weak_device_prev_direct_video_output",
         "adb_cluster_activity_enabled", "platform21_cluster_enabled",
         "center_map_overlay", "center_map_auto_hide", "center_map_follows_dashboard",
         "right_hand_drive", "hide_top_bar", "hide_bottom_bar", "temporary_system_bars",
         "harman_fullscreen", "carplay_same_task", "safe_area_draw_outside",
-        "main_display_disable_safe_area", "declare_automatic_appearance", "display_appearance_updates",
-        "fit_screen_shape",
-        "adapt_pip_resolution", "auto_start_on_boot", "bt_suspend_during_carplay", "bluetooth_auto_on",
+        "main_display_disable_safe_area", "declare_automatic_appearance", "fit_screen_shape",
+        "adapt_pip_resolution", "auto_start_on_boot", "bt_suspend_during_carplay",
         "hide_byd_call_popup", "launcher_bubble",
-        "location_reporting_enabled", "external_controller", "limit_control_connections",
+        "location_reporting_enabled", "external_controller",
     )
     private val AIRPLAY_INT_KEYS = setOf(
         "ui_scale_percent", "display_scale_tenths", "display_scale_percent",
@@ -89,12 +81,11 @@ object SettingsBackupCodec {
         "media_buffer_ms", "wired_media_buffer_ms", "ambient_delay_seconds",
         "settings_gesture_fingers", "display_width_physical_mm",
         "black_corner_radius_dp", "launcher_bubble_size", "bt_suspend_delay_seconds",
-        "weak_device_prev_display_scale_percent", "weak_device_prev_wireless_music_buffer_millis",
         // Fixed keys of the carplay_night_ prefix family.
         "carplay_night_start_minute", "carplay_night_end_minute",
     )
     private val AIRPLAY_STRING_KEYS = setOf(
-        "app_appearance", "manual_hotspot_band", "manual_hotspot_security",
+        "app_appearance", "manual_hotspot_band", "manual_hotspot_security", "pixel_budget_tier",
         "display_physical_size_basis", "usb_charging_current", "wireless_hotspot_mode",
         "carplay_night_mode",
     )
@@ -105,7 +96,6 @@ object SettingsBackupCodec {
     private val DIPLAY_KEYS = setOf(
         "auto_connect",
         "connect_on_phone_bluetooth",
-        "ask_which_iphone",
         "default_connection_mode",
         "settings_force_full_layout",
         "app_appearance_button",
@@ -115,7 +105,7 @@ object SettingsBackupCodec {
     )
     // The diplay file's getBoolean / getInt / getString keys; settings_gesture_fingers is shared with the main file.
     private val DIPLAY_BOOLEAN_KEYS = setOf(
-        "auto_connect", "connect_on_phone_bluetooth", "ask_which_iphone", "settings_force_full_layout",
+        "auto_connect", "connect_on_phone_bluetooth", "settings_force_full_layout",
     )
     private val DIPLAY_INT_KEYS = setOf("settings_gesture_fingers")
     private val DIPLAY_STRING_KEYS = setOf("default_connection_mode")
@@ -125,7 +115,7 @@ object SettingsBackupCodec {
     private val PICTURE_KEYS = CarPlayPicture.keys.toSet()
     // The driver's choices only. "ignore_off_report" records what one car's firmware reports, so it stays out.
     private val CAR_HOTSPOT_KEYS = setOf("auto_enable", "config_write")
-    private val ZEEKR_INTERACTION_KEYS = setOf("media_enabled", "auto_select", "controls_enabled", "cluster_stock_layout", "cluster_layout_mode")
+    private val ZEEKR_INTERACTION_KEYS = setOf("media_enabled", "auto_select", "controls_enabled")
     private val FILES = mapOf(
         "xcertplay_airplay" to Policy.Allow(AIRPLAY_KEYS, AIRPLAY_PREFIXES, types = AIRPLAY_TYPES),
         "diplay" to Policy.Allow(DIPLAY_KEYS, types = DIPLAY_TYPES),
@@ -134,6 +124,13 @@ object SettingsBackupCodec {
         // has no type to compare with, so the type is declared here.
         "carplay_picture" to Policy.Allow(PICTURE_KEYS, types = PICTURE_KEYS.associateWith { KeyType.INT }),
         "diplay_car_hotspot" to Policy.Allow(CAR_HOTSPOT_KEYS, types = CAR_HOTSPOT_KEYS.associateWith { KeyType.BOOLEAN }),
+        // Split screen and side panel keep their own files. Only the driver's choices travel;
+        // the remembered split-window fractions describe one car's screen, so they stay out.
+        "diplay_split_screen" to Policy.Allow(setOf("enabled"), types = mapOf("enabled" to KeyType.BOOLEAN)),
+        "diplay_side_panel" to Policy.Allow(
+            setOf("enabled", "carplay_sixths"),
+            types = mapOf("enabled" to KeyType.BOOLEAN, "carplay_sixths" to KeyType.INT),
+        ),
     )
 
     private enum class KeyType { BOOLEAN, INT, STRING }
@@ -153,6 +150,8 @@ object SettingsBackupCodec {
     }
 
     fun export(context: Context, appVersion: String): ByteArray {
+        // Do not export the old pinned defaults as explicit choices.
+        AirPlayPersistence.migrateLegacyDefaults(context)
         val root = JSONObject()
         root.put("format", FORMAT)
         root.put("version", VERSION)
@@ -174,6 +173,8 @@ object SettingsBackupCodec {
     }
 
     fun import(context: Context, document: ByteArray): SettingsImportOutcome {
+        // Settle the one-time migration first, or it would later clear values this import wrote.
+        AirPlayPersistence.migrateLegacyDefaults(context)
         val root = runCatching { JSONObject(document.toString(Charsets.UTF_8)) }.getOrNull()
             ?: return SettingsImportOutcome(0, 0, invalid = true)
         if (root.optString("format") != FORMAT || root.optInt("version", Int.MIN_VALUE) !in 1..VERSION) {

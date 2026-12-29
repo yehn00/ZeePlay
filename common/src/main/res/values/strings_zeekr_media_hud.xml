@@ -1,0 +1,6 @@
+<resources>
+    <string name="settings_zeekr_lyrics">Synchronized lyrics</string>
+    <string name="settings_zeekr_lyrics_description">Look up lyrics for the current CarPlay song on LRCLIB and show them in the vehicle media card. Sends song title, artist, album and duration. Applies at the next connection.</string>
+    <string name="settings_zeekr_hud_editor">Edit compact HUD layout</string>
+    <string name="zeekr_hud_editor_hint">Drag the arrow, distance, road name or arrival time to move it. Save to apply.</string>
+</resources>

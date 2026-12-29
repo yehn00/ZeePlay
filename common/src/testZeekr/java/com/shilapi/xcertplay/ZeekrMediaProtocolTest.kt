@@ -71,14 +71,14 @@ class ZeekrMediaProtocolTest {
         for (code in 1..4) assertEquals(1, intCall(client, ZeekrMediaProtocol.CLIENT, code))
         assertEquals(listOf(CarPlayMediaButton.PLAY, CarPlayMediaButton.PAUSE, CarPlayMediaButton.NEXT, CarPlayMediaButton.PREVIOUS), sent)
         assertEquals(0, intCall(client, ZeekrMediaProtocol.CLIENT, 8) { it.writeInt(2) })
-        assertEquals(1, intCall(client, ZeekrMediaProtocol.CLIENT, 8) { it.writeInt(6) })
+        assertEquals(1, intCall(client, ZeekrMediaProtocol.CLIENT, 8) { it.writeInt(38) })
         active = false
         assertEquals(0, intCall(client, ZeekrMediaProtocol.CLIENT, 1))
         assertEquals(5, sent.size)
         assertEquals(0, intCall(client, ZeekrMediaProtocol.CLIENT, 36) { it.writeLong(4000L) })
     }
 
-    @Test fun sourceSwitchIgnoresOwnUserAndEmptyOwnerAndRejectsPassengerControls() {
+    @Test fun sourceSwitchIgnoresOwnUserAndEmptyOwnerAndAcceptsVehicleControls() {
         var lost = 0
         var controls = 0
         val client = createZeekrMusicClient("diplay", { true }, { Binder() }, { 0L }, { controls++; true }, { lost++ })
@@ -86,8 +86,13 @@ class ZeekrMediaProtocolTest {
             ZeekrMediaProtocol.command(client, ZeekrMediaProtocol.CLIENT, 25) { it.writeString(owner) }
         }
         assertEquals(1, lost)
-        assertEquals(0, intCall(client, ZeekrMediaProtocol.CLIENT, 41) { it.writeInt(0); it.writeInt(1); it.writeStrongBinder(null) })
-        assertEquals(0, controls)
+        // The shipped 8295 client forwards vehicle-control commands whatever display field is carried.
+        assertEquals(1, intCall(client, ZeekrMediaProtocol.CLIENT, 41) { it.writeInt(0); it.writeInt(1); it.writeStrongBinder(null) })
+        assertEquals(1, intCall(client, ZeekrMediaProtocol.CLIENT, 43) { it.writeInt(0); it.writeInt(0); it.writeStrongBinder(null) })
+        assertEquals(2, controls)
+        // A source-select request without a payload is accepted; a different source is still refused.
+        assertEquals(1, intCall(client, ZeekrMediaProtocol.CLIENT, 8))
+        assertEquals(0, intCall(client, ZeekrMediaProtocol.CLIENT, 8) { it.writeInt(2) })
     }
 
     @Test fun infoUsesVendorPlaybackStatesAndAdvertisesOnlyImplementedCapabilities() {
@@ -109,16 +114,38 @@ class ZeekrMediaProtocolTest {
         } finally { request.recycle(); response.recycle() }
     }
 
+    @Test fun mediaCardReadsTimedLyricsOnlyWhileTheSourceIsAvailable() {
+        var active = true
+        var position = 0L
+        val lrc = "[offset:100]\n[00:01.00][00:06.00]First line\n[00:03.50]Second line\n[00:04.00]"
+        val timed = ZeekrTimedLyrics.parse(lrc)
+        val info = createZeekrPlaybackInfo("diplay", { CarPlayNowPlaying() }, { null }, { null },
+            available = { active }, lyrics = { timed.text }, lyricLine = { timed.lineAt(position) },
+            positionMillis = { position })
+        assertEquals(lrc, ZeekrMediaProtocol.call(info, ZeekrMediaProtocol.INFO, 12) { it.readString() })
+        // ZCarPlay's LyricEngine.d(): first line before the start, last line through a gap,
+        // and a timestamped empty line is dropped rather than blanking the card.
+        for ((elapsed, expected) in listOf(0L to "First line", 1000L to "First line", 3500L to "Second line",
+            4000L to "Second line", 6000L to "First line")) {
+            position = elapsed
+            assertEquals(expected, ZeekrMediaProtocol.call(info, ZeekrMediaProtocol.INFO, 14) { it.readString() })
+            assertEquals(elapsed, ZeekrMediaProtocol.call(info, ZeekrMediaProtocol.INFO, 42) { it.readLong() })
+        }
+        active = false
+        assertEquals("", ZeekrMediaProtocol.call(info, ZeekrMediaProtocol.INFO, 12) { it.readString() })
+        assertEquals("", ZeekrMediaProtocol.call(info, ZeekrMediaProtocol.INFO, 14) { it.readString() })
+    }
+
     @Test fun selectionEndpointChecksPayloadAndDoesNotInventSuccess() {
         var calls = 0
         val selected: (Int, Int) -> Boolean = { source, display ->
-            if (source == 6 && display == 0) { calls++; true } else false
+            if (source == 38 && display == 0) { calls++; true } else false
         }
-        assertTrue(zeekrSelection("onSourceSelected", "{\"sourceType\":6,\"from\":1}", selected))
-        assertFalse(zeekrSelection("onSourceSelectedWithDisplayId", "{\"sourceType\":6,\"displayId\":1}", selected))
+        assertTrue(zeekrSelection("onSourceSelected", "{\"sourceType\":38,\"from\":1}", selected))
+        assertFalse(zeekrSelection("onSourceSelectedWithDisplayId", "{\"sourceType\":38,\"displayId\":1}", selected))
         assertFalse(zeekrSelection("onSourceSelected", "{}", selected))
         assertFalse(zeekrSelection("onSourceSelected", "bad json", selected))
-        assertFalse(zeekrSelection("unknown", "{\"sourceType\":6}", selected))
+        assertFalse(zeekrSelection("unknown", "{\"sourceType\":38}", selected))
         assertEquals(1, calls)
         val endpoint = createZeekrSelectionEndpoint(selected)
         val result = ZeekrMediaProtocol.call(endpoint, ZeekrMediaProtocol.SUPPORT, 1, {

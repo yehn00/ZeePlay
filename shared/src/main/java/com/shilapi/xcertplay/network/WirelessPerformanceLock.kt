@@ -3,58 +3,85 @@ package com.shilapi.xcertplay.network
 import android.content.Context
 import android.net.wifi.WifiManager
 import android.os.Build
+import java.io.Closeable
 
-/** Optional per-session hints only; never changes network selection or Wi-Fi settings. */
-object WirelessPerformanceSettings {
-    private const val KEY = "wireless_performance_lock"
-    fun enabled(context: Context): Boolean = context.getSharedPreferences("xcertplay_airplay", Context.MODE_PRIVATE).getBoolean(KEY, false)
-    fun save(context: Context, enabled: Boolean) {
-        context.getSharedPreferences("xcertplay_airplay", Context.MODE_PRIVATE).edit().putBoolean(KEY, enabled).apply()
-    }
-}
-
+/** Keeps wireless CarPlay responsive while the session is active, including in the background. */
 internal class WirelessPerformanceLock(
-    private val modes: List<Int>,
-    private val create: (Int) -> Handle,
-    private val log: (String) -> Unit = {},
-) : AutoCloseable {
-    interface Handle { fun acquire(); fun release() }
-    private val held = mutableListOf<Handle>()
-    @Synchronized fun acquire() {
-        if (held.isNotEmpty()) return
-        for (mode in modes) {
-            var handle: Handle? = null
+    context: Context,
+    private val log: (String) -> Unit,
+) : Closeable {
+    private val appContext = context.applicationContext
+    private var highPerformance: WifiManager.WifiLock? = null
+    private var lowLatency: WifiManager.WifiLock? = null
+
+    @Synchronized
+    fun acquire() {
+        // Best effort only: a lock failure must never break the wireless session.
+        val wasHeld = highPerformance != null || lowLatency != null
+        try {
+            val manager = appContext.getSystemService(WifiManager::class.java)
+            if (manager == null) {
+                log("Wireless Wi-Fi lock unavailable: no WifiManager")
+                com.shilapi.xcertplay.diagnostics.ProbeDiagnostics.wifiLockFailure()
+                return
+            }
+            if (highPerformance == null) {
+                highPerformance = acquire(manager, WifiManager.WIFI_MODE_FULL_HIGH_PERF, "xcertplay:high-performance")
+            }
+            // Android applies low latency only while the app is foreground; high performance covers background use.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && lowLatency == null) {
+                lowLatency = acquire(manager, WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "xcertplay:low-latency")
+            }
+        } catch (error: RuntimeException) {
+            log("Wireless Wi-Fi lock unavailable: ${error.message}")
+            com.shilapi.xcertplay.diagnostics.ProbeDiagnostics.wifiLockFailure()
+        }
+        // Diagnostic state only, recorded on change so repeated acquires stay silent.
+        if (!wasHeld && (highPerformance != null || lowLatency != null)) recordState(acquired = true)
+    }
+
+    private fun recordState(acquired: Boolean) {
+        com.shilapi.xcertplay.diagnostics.ProbeDiagnostics.wifiLockState(
+            highPerformanceHeld = highPerformance?.isHeld,
+            lowLatencyHeld = lowLatency?.isHeld,
+            acquired = acquired,
+        )
+    }
+
+    private fun acquire(manager: WifiManager, mode: Int, tag: String): WifiManager.WifiLock? {
+        return try {
+            manager.createWifiLock(mode, tag).apply {
+                setReferenceCounted(false)
+                acquire()
+                log("Wireless Wi-Fi lock acquired: $tag")
+            }
+        } catch (error: RuntimeException) {
+            log("Wireless Wi-Fi lock unavailable: $tag: ${error.message}")
+            com.shilapi.xcertplay.diagnostics.ProbeDiagnostics.wifiLockFailure()
+            null
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        val wasHeld = highPerformance != null || lowLatency != null
+        listOfNotNull(lowLatency, highPerformance).forEach { lock ->
             try {
-                handle = create(mode)
-                handle.acquire()
-                held.add(handle)
-            } catch (_: RuntimeException) {
-                // A vendor may reject one mode while allowing the other.
-                runCatching { handle?.release() }
-                log("Wi-Fi performance hint unavailable mode=$mode")
+                if (lock.isHeld) lock.release()
+            } catch (error: RuntimeException) {
+                log("Wireless Wi-Fi lock release failed: ${error.message}")
+                com.shilapi.xcertplay.diagnostics.ProbeDiagnostics.wifiLockFailure()
             }
         }
-        // The diagnostic report then shows whether a session ran with the hints, for an on/off comparison.
-        log("Wi-Fi performance hints held=${held.size}/${modes.size}")
-    }
-    @Synchronized override fun close() {
-        val previous = held.toList()
-        held.clear()
-        previous.reversed().forEach { runCatching { it.release() } }
-        if (previous.isNotEmpty()) log("Wi-Fi performance hints released")
-    }
-    companion object {
-        @Suppress("DEPRECATION")
-        fun modes(sdk: Int): List<Int> = listOf(WifiManager.WIFI_MODE_FULL_HIGH_PERF) +
-            if (sdk >= 29) listOf(WifiManager.WIFI_MODE_FULL_LOW_LATENCY) else emptyList()
-        fun create(context: Context, log: (String) -> Unit): WirelessPerformanceLock =
-            WirelessPerformanceLock(modes(Build.VERSION.SDK_INT), { mode ->
-                val manager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                val lock = manager.createWifiLock(mode, "DiPlay:wireless-session").apply { setReferenceCounted(false) }
-                object : Handle {
-                    override fun acquire() = lock.acquire()
-                    override fun release() { if (lock.isHeld) lock.release() }
-                }
-            }, log)
+        lowLatency = null
+        highPerformance = null
+        if (wasHeld) {
+            log("Wireless Wi-Fi lock released")
+            com.shilapi.xcertplay.diagnostics.ProbeDiagnostics.wifiLockState(
+                highPerformanceHeld = false,
+                lowLatencyHeld = false,
+                acquired = false,
+            )
+        }
     }
 }

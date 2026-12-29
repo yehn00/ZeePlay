@@ -1,0 +1,16 @@
+<resources>
+    <string name="settings_zeekr_rearview">Dijital dikiz aynası (deneysel)</string>
+    <string name="rearview_camera">Kamera seç</string>
+    <string name="rearview_display">İkincil ekranı seç</string>
+    <string name="rearview_stop">Önizlemeyi durdur</string>
+    <string name="rearview_unavailable">Önizleme kullanılamıyor. Kamera iznini ve bağlı ikincil ekranları kontrol edin.</string>
+    <string name="rearview_enable_hint">Seçilen kamerayı seçilen ikincil ekranda gösterir.</string>
+    <string name="rearview_crop">Görüntü kırpma</string>
+    <string name="rearview_flip">Yatay aynalama</string>
+    <string name="rearview_flip_hint">Görüntüyü geleneksel dikiz aynası gibi ters çevirir.</string>
+    <string name="rearview_note">Cihaz notu</string>
+    <string name="rearview_refresh">Kameraları ve ekranları yenile</string>
+    <string name="rearview_camera_back">Arka kamera</string>
+    <string name="rearview_camera_front">Ön kamera</string>
+    <string name="rearview_camera_external">Harici kamera</string>
+</resources>

@@ -96,6 +96,16 @@ internal class VideoDecodeQueue(
 
     fun poll(timeoutMillis: Long): VideoJob? = jobs.poll(timeoutMillis, TimeUnit.MILLISECONDS)
 
+    /** Preserve visible progress even when decode keeps pace with a persistently late input queue. */
+    fun canSkipPresentation(nowNs: Long, lastPresentationNs: Long): Boolean =
+        lastPresentationNs != 0L && nowNs - lastPresentationNs < TimeUnit.MILLISECONDS.toNanos(33) &&
+            hasLateFrame(nowNs)
+
+    fun hasLateFrame(nowNs: Long): Boolean =
+        (jobs.peek() as? VideoJob.Frame)?.let {
+            nowNs - it.receivedNs >= TimeUnit.MILLISECONDS.toNanos(100)
+        } ?: false
+
     /** Removes and returns every queued job, for a worker that is shutting down. */
     @Synchronized fun drain(): List<VideoJob> = ArrayList<VideoJob>().also { jobs.drainTo(it) }
 }
@@ -108,13 +118,22 @@ internal object DecoderInputPump {
         dequeue: () -> Int,
         nanoTime: () -> Long = System::nanoTime,
         timeoutNs: Long = TimeUnit.MILLISECONDS.toNanos(500),
+        lastOutputNs: (() -> Long)? = null,
+        onInputWait: () -> Unit = {},
     ): Int {
         val start = nanoTime()
+        var reported = false
         while (running()) {
             drain()
             val index = dequeue()
+            val now = nanoTime()
+            if (!reported && now - start >= TimeUnit.MILLISECONDS.toNanos(60)) {
+                reported = true
+                onInputWait()
+            }
             if (index >= 0) return index
-            if (nanoTime() - start >= timeoutNs) break
+            val progress = maxOf(start, lastOutputNs?.invoke() ?: start)
+            if (now - progress >= timeoutNs || now - start >= timeoutNs * 3) break
         }
         return -1
     }

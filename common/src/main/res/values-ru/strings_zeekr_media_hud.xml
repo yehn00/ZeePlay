@@ -1,0 +1,6 @@
+<resources>
+    <string name="settings_zeekr_lyrics">Синхронный текст песни</string>
+    <string name="settings_zeekr_lyrics_description">Отправляет название, исполнителя, альбом и длительность песни CarPlay в LRCLIB для показа текста в медиакарточке. Применяется при следующем подключении.</string>
+    <string name="settings_zeekr_hud_editor">Настроить компактный HUD</string>
+    <string name="zeekr_hud_editor_hint">Перетащите стрелку, расстояние, название дороги или время прибытия. Сохраните изменения.</string>
+</resources>

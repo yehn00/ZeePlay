@@ -20,6 +20,28 @@ class AirPlayInfoPlistTest {
         cluster = AirPlayDisplayConfig(widthPixels = 960, heightPixels = 360),
     )
 
+    @Test
+    fun dolbyEnablesBufferedTransportByDefaultAndKeepsTheAacOffer() {
+        val base = twoDisplayConfig()
+        val legacy = AirPlayInfoPlist.build(base)
+        val capable = base.copy(dolbyBufferedFormats = listOf(51, 50))
+        val dolby = AirPlayInfoPlist.build(capable)
+        assertFalse(legacy.containsKey("mainBufferedInfo"))
+        assertTrue(MAIN_BUFFERED_FEATURE in setupEnabledFeatures(capable, listOf(MAIN_BUFFERED_FEATURE)))
+        assertFalse(MAIN_BUFFERED_FEATURE in setupEnabledFeatures(base, listOf(MAIN_BUFFERED_FEATURE)))
+        assertEquals(mapOf("DCXEnabled" to true), dolby["mainBufferedInfo"])
+        val formats = dolby["audioFormats"] as List<*>
+        val original = legacy["audioFormats"] as List<*>
+        assertEquals(original, formats.dropLast(1))
+        val buffered = formats.last() as Map<*, *>
+        assertEquals(103, buffered["type"])
+        assertEquals(0x400000, buffered["audioOutputFormats"])
+        assertEquals(listOf(51L, 50L, 23L), buffered["audioOutputFormatsExtended"])
+        val disabled = AirPlayInfoPlist.build(base.copy(disableAudioOutput = true, dolbyBufferedFormats = listOf(51)))
+        assertFalse(disabled.containsKey("mainBufferedInfo"))
+        assertFalse(disabled.containsKey("audioFormats"))
+    }
+
     /** What every release since 0.2.16 puts in /info for one display of [twoDisplayConfig], in wire order. */
     private fun displaySince0216(uuid: String, type: Int, width: Int, height: Int, heightPhysical: Int) = linkedMapOf<String, Any?>(
         "uuid" to uuid,

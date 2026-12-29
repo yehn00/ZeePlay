@@ -1,0 +1,6 @@
+<resources>
+    <string name="settings_zeekr_lyrics">동기화 가사</string>
+    <string name="settings_zeekr_lyrics_description">CarPlay 곡의 제목, 아티스트, 앨범, 재생 시간을 LRCLIB에 보내 차량 미디어 카드에 가사를 표시합니다. 다음 연결 시 적용됩니다.</string>
+    <string name="settings_zeekr_hud_editor">간편 HUD 배치 편집</string>
+    <string name="zeekr_hud_editor_hint">화살표, 거리, 도로 이름 또는 도착 시간을 끌어서 옮긴 후 저장하세요.</string>
+</resources>

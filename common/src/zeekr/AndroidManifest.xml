@@ -1,22 +1,58 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
-    <!-- Reading the car hotspot (getSoftApConfiguration) needs one of these. Both are granted only when the
-         build is signed with the car's platform key; on other cars they stay ungranted and the driver enters
-         the hotspot details by hand. No sharedUserId and no NETWORK_SETUP_WIZARD. -->
-    <uses-permission android:name="android.permission.NETWORK_SETTINGS" tools:ignore="ProtectedPermissions" />
-    <uses-permission android:name="android.permission.OVERRIDE_WIFI_CONFIG" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.car.permission.CAR_SPEED" />
     <uses-permission android:name="android.car.permission.CAR_POWERTRAIN" />
     <uses-permission android:name="android.car.permission.CAR_ENERGY" />
     <uses-permission android:name="android.car.permission.CAR_INFO" />
+    <uses-permission android:name="android.car.permission.CAR_ENERGY_PORTS" />
+    <uses-permission android:name="android.car.permission.CAR_EXTERIOR_ENVIRONMENT" />
+    <uses-permission android:name="android.car.permission.READ_CAR_DISPLAY_UNITS" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
         <package android:name="com.aptiv.wifi" />
         <package android:name="com.zeekr.coreservice" />
+        <package android:name="com.zeekr.carservice" />
+        <package android:name="com.zeekr.autopilotservice" />
+        <package android:name="com.zeekr.vehicle.service" />
         <package android:name="com.zeekr.mediacenter" />
     </queries>
-    <application>
+    <application android:usesCleartextTraffic="true">
         <uses-library android:name="android.car" android:required="false" />
+        <uses-library android:name="ecarx.adaptapi.impl.xml" android:required="false" />
+        <activity
+            android:name="com.shilapi.xcertplay.StreamingMirrorActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:resizeableActivity="true"
+            android:taskAffinity="${applicationId}.rearview"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar.Fullscreen">
+            <meta-data
+                android:name="zeekr_app_display_config"
+                android:resource="@xml/zeekr_display_config" />
+        </activity>
+        <service
+            android:name="com.shilapi.xcertplay.StreamingMirrorService"
+            android:exported="false"
+            android:foregroundServiceType="camera" />
         <meta-data android:name="ZeekrMediaClientSupport" android:resource="@xml/zeekr_media_config" />
+        <!-- Media-center launch action declared in session metadata/status (LAUNCH_INTENT). -->
+        <activity android:name="com.shilapi.xcertplay.CarPlayHostActivity">
+            <meta-data
+                android:name="zeekr_app_display_config"
+                android:resource="@xml/zeekr_display_config" />
+            <intent-filter>
+                <action android:name="com.shilapi.xcertplay.CARPLAY_SOURCE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
         <service android:name="com.shilapi.xcertplay.ZeekrMediaIntentService" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.acton.send.mediacenter" />

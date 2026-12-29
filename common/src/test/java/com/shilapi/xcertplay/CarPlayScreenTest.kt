@@ -9,6 +9,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Switch
 import com.shilapi.xcertplay.backup.SettingsBackupCodec
+import com.shilapi.xcertplay.host.BuildConfig
 import com.shilapi.xcertplay.host.R
 import org.json.JSONObject
 import org.junit.After
@@ -61,10 +62,11 @@ class CarPlayScreenTest {
         ReflectionHelpers.setField(DiPlayBootstrap, "ready", bootstrapReady)
     }
 
-    @Test fun theSettingIsOffByDefaultAndCarPlayKeepsItsOwnTask() {
-        assertFalse(AirPlayPersistence.loadCarPlaySameTask(app))
-        assertEquals(CarPlayHostActivity::class.java, CarPlayScreen.target(app))
-        assertEquals(CarPlayHostActivity::class.java.name, CarPlayScreen.intent(app).component?.className)
+    @Test fun theDefaultTargetUsesTheLauncherCardOnlyInZeekr() {
+        val target = if (BuildConfig.IS_ZEEKR) SameTaskCarPlayHostActivity::class.java else CarPlayHostActivity::class.java
+        assertEquals(BuildConfig.IS_ZEEKR, AirPlayPersistence.loadCarPlaySameTask(app))
+        assertEquals(target, CarPlayScreen.target(app))
+        assertEquals(target.name, CarPlayScreen.intent(app).component?.className)
     }
 
     @Test fun onlyTheNewDeclarationJoinsDiPlaysTask() {
@@ -150,6 +152,7 @@ class CarPlayScreenTest {
     }
 
     @Test fun aForwardedScreenLeavesTheOpenScreenAlone() {
+        AirPlayPersistence.saveCarPlaySameTask(app, false)
         val open = open(CarPlayHostActivity::class.java)
         val registered: () -> Unit = {}
         AirPlayPersistence.overlaySettingsListener = registered
@@ -168,6 +171,7 @@ class CarPlayScreenTest {
     }
 
     @Test fun changingTheSettingClosesTheScreenOfTheOtherDeclarationOnly() {
+        AirPlayPersistence.saveCarPlaySameTask(app, false)
         val separate = open(CarPlayHostActivity::class.java)
 
         assertFalse(CarPlayScreen.closeIfElsewhere(app))
@@ -181,6 +185,7 @@ class CarPlayScreenTest {
     }
 
     @Test fun theSwitchIsInAdvancedExperimentalDisplayAndClosesTheOpenScreen() {
+        AirPlayPersistence.saveCarPlaySameTask(app, false)
         val unopened = Robolectric.buildActivity(CarPlayHostActivity::class.java).get()
         ReflectionHelpers.setField(CarPlayScreen, "open", WeakReference<CarPlayHostActivity>(unopened))
         settings = Robolectric.buildActivity(DiPlayActivity::class.java,
@@ -211,6 +216,7 @@ class CarPlayScreenTest {
     }
 
     @Test fun theDiagnosticReportSaysWhereCarPlayRuns() {
+        AirPlayPersistence.saveCarPlaySameTask(app, false)
         assertEquals("sameTask=false open=none", CarPlayScreen.report(app))
         AirPlayPersistence.saveCarPlaySameTask(app, true)
         val screen = open(SameTaskCarPlayHostActivity::class.java)

@@ -3,6 +3,7 @@ package com.shilapi.xcertplay
 import android.content.Context
 import android.os.IBinder
 import android.os.Parcel
+import android.provider.Settings
 import android.util.Log
 
 /**
@@ -29,6 +30,78 @@ internal object GeelyClusterProjection {
     /** Whether this process asked for the projection and has not handed it back. */
     @Volatile private var heldInProcess = false
 
+    /** Result of the read-only-plus-restore DimNaviService probe used by the HUD self-test. */
+    data class SelfTestProbe(
+        val serviceExists: Boolean = false,
+        val status: Boolean? = null,
+        val statusError: String? = null,
+        val writeTrue: Boolean? = null,
+        val writeFalse: Boolean? = null,
+        val restoreOk: Boolean? = null,
+        val error: String? = null,
+        val canWriteSettings: Boolean? = null,
+        val settingValue: Int? = null,
+    )
+
+    /**
+     * Reads transact 10, then only when the service exists tries transact 9 true/false and restores
+     * the original (or off when the original could not be read) in finally. Does not touch the
+     * persisted projection claim or the in-process flag.
+     */
+    fun probeForSelfTest(context: Context): SelfTestProbe {
+        val app = context.applicationContext
+        val canWrite = runCatching { Settings.System.canWrite(app) }.getOrNull()
+        val setting = runCatching {
+            Settings.System.getInt(app.contentResolver, "key_car_settings_hud_navigation", -1)
+        }.getOrNull()
+        val binder = service()
+        if (binder == null) {
+            return SelfTestProbe(
+                serviceExists = false,
+                error = "service_missing",
+                canWriteSettings = canWrite,
+                settingValue = setting,
+            )
+        }
+        var status: Boolean? = null
+        var statusError: String? = null
+        try {
+            status = queryStatus(binder)
+        } catch (error: Throwable) {
+            statusError = describe(error)
+        }
+        var writeTrue: Boolean? = null
+        var writeFalse: Boolean? = null
+        var restoreOk: Boolean? = null
+        var firstError: String? = statusError
+        try {
+            writeTrue = runCatching { sendSwitch(binder, true); true }
+                .onFailure { if (firstError == null) firstError = describe(it) }
+                .getOrNull()
+            writeFalse = runCatching { sendSwitch(binder, false); true }
+                .onFailure { if (firstError == null) firstError = describe(it) }
+                .getOrNull()
+        } finally {
+            restoreOk = runCatching { sendSwitch(binder, status == true); true }
+                .onFailure { if (firstError == null) firstError = describe(it) }
+                .getOrDefault(false)
+        }
+        return SelfTestProbe(
+            serviceExists = true,
+            status = status,
+            statusError = statusError,
+            writeTrue = writeTrue,
+            writeFalse = writeFalse,
+            restoreOk = restoreOk,
+            error = firstError,
+            canWriteSettings = canWrite,
+            settingValue = setting,
+        )
+    }
+
+    private fun describe(error: Throwable): String =
+        error.javaClass.simpleName + (error.message?.replace('\n', ' ')?.trim()?.let { ": $it" } ?: "")
+
     /**
      * Reads the head unit's projection state, or null when the answer cannot be obtained (service not
      * registered, transaction refused). The state is head-unit-wide: the stock map drives the same
@@ -37,6 +110,16 @@ internal object GeelyClusterProjection {
      */
     fun status(): Boolean? {
         val binder = service() ?: return null
+        return try {
+            queryStatus(binder)
+        } catch (error: Throwable) {
+            // Polled, so a failure is logged but never treated as "off": the watchdog acts on evidence.
+            Log.w(TAG, "dim projection: getDimProjectScreenStatus() failed", error)
+            null
+        }
+    }
+
+    private fun queryStatus(binder: IBinder): Boolean {
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
         return try {
@@ -44,10 +127,6 @@ internal object GeelyClusterProjection {
             binder.transact(GET_PROJECT_SCREEN_STATUS, data, reply, 0)
             reply.readException()
             reply.readInt() != 0
-        } catch (error: Throwable) {
-            // Polled, so a failure is logged but never treated as "off": the watchdog acts on evidence.
-            Log.w(TAG, "dim projection: getDimProjectScreenStatus() failed", error)
-            null
         } finally {
             reply.recycle()
             data.recycle()
@@ -67,13 +146,8 @@ internal object GeelyClusterProjection {
             Log.i(TAG, "dim projection: DimNaviService is not registered")
             return false
         }
-        val data = Parcel.obtain()
-        val reply = Parcel.obtain()
         return try {
-            data.writeInterfaceToken(DESCRIPTOR)
-            data.writeInt(if (on) 1 else 0)
-            binder.transact(NOTIFY_PROJECT_SCREEN_SWITCH, data, reply, 0)
-            reply.readException()
+            sendSwitch(binder, on)
             Log.i(TAG, "dim projection: notifyDimProjectScreenSwitch($on) ok")
             if (context != null) AirPlayPersistence.saveClusterProjectionHeld(context, on)
             heldInProcess = on
@@ -81,6 +155,17 @@ internal object GeelyClusterProjection {
         } catch (error: Throwable) {
             Log.w(TAG, "dim projection: notifyDimProjectScreenSwitch($on) failed", error)
             false
+        }
+    }
+
+    private fun sendSwitch(binder: IBinder, on: Boolean) {
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(DESCRIPTOR)
+            data.writeInt(if (on) 1 else 0)
+            binder.transact(NOTIFY_PROJECT_SCREEN_SWITCH, data, reply, 0)
+            reply.readException()
         } finally {
             reply.recycle()
             data.recycle()

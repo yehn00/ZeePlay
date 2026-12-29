@@ -45,8 +45,6 @@ internal class AudioFocusCoordinator(
     private val enabled: Boolean,
     private val muteMediaOnTransientLoss: Boolean = true,
     private val report: (String) -> Unit = {},
-    /** A change Android sent to this coordinator's own music request, outside its monitor; not external changes. */
-    private val onMediaFocusChange: (Int) -> Unit = {},
 ) {
     private data class Entry(val channel: AudioChannel, val attributes: AudioAttributes, var appliedVolume: Float = FULL_VOLUME)
 
@@ -57,16 +55,10 @@ internal class AudioFocusCoordinator(
     private var mediaVolume = FULL_VOLUME
     private var closed = false
     private var focusGeneration = 0L
-    private var listenerGeneration = focusGeneration
     private var currentListener = listenerFor(focusGeneration)
     internal val listener: AudioManager.OnAudioFocusChangeListener get() = currentListener
 
     private fun listenerFor(generation: Long) = AudioManager.OnAudioFocusChangeListener { change ->
-        if (applyFocusChange(generation, change) == AudioChannel.MEDIA) runCatching { onMediaFocusChange(change) }
-    }
-
-    /** The channel of the request [change] was applied to, or null when it was dropped. */
-    private fun applyFocusChange(generation: Long, change: Int): AudioChannel? =
         synchronized(this) {
             // Android may have queued callbacks before a request was abandoned or replaced.
             if (generation != focusGeneration || request == null || active.isEmpty()) {
@@ -78,7 +70,7 @@ internal class AudioFocusCoordinator(
                         " stale=${generation != focusGeneration} noRequest=${request == null}" +
                         " activeTracks=${active.size}")
                 }
-                return@synchronized null
+                return@synchronized
             }
             runCatching { report("Audio: focus change=$change activeTracks=${active.size}") }
             when (change) {
@@ -94,8 +86,8 @@ internal class AudioFocusCoordinator(
                 // Keep CarPlay audio running on permanent loss. Some head units
                 // do not send a later gain callback after taking focus back.
             }
-            requestedChannel
         }
+    }
 
     @Synchronized
     fun acquire(track: AudioTrack, channel: AudioChannel, attributes: AudioAttributes) {
@@ -121,9 +113,9 @@ internal class AudioFocusCoordinator(
         applyMediaVolume(rebuilt, entry)
     }
 
-    /** A change to the media-key session's request; the sink passes it to its renderers itself. */
     fun onExternalFocusChange(change: Int) {
-        applyFocusChange(synchronized(this) { listenerGeneration }, change)
+        val current = synchronized(this) { currentListener }
+        current.onAudioFocusChange(change)
     }
 
     @Synchronized
@@ -154,15 +146,13 @@ internal class AudioFocusCoordinator(
             AudioChannel.ASSISTANT -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
             AudioChannel.NAVIGATION -> return
         }
-        listenerGeneration = focusGeneration
         currentListener = listenerFor(focusGeneration)
         val next = AudioFocusRequestCompat(gain, primary.attributes, currentListener, Handler(Looper.getMainLooper()))
         request = next
         requestedChannel = primary.channel
         val result = manager?.let(next::request)
         if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) setMediaVolume(FULL_VOLUME)
-        val line = "Audio: focus requested channel=${primary.channel.reportName()} gain=$gain granted=$result " +
-            "activeTracks=${active.size}"
+        val line = "Audio: focus requested channel=${primary.channel} gain=$gain granted=$result activeTracks=${active.size}"
         Log.i(TAG, line)
         runCatching { report(line) }
     }
@@ -220,6 +210,7 @@ class AndroidMediaSink(
     /** Start level for calls; 0 keeps the low-latency level (see [MediaAudioBuffer.plan]). */
     private val callBufferMillis: Int = 0,
     private val onAudioDiagnostic: (String) -> Unit = {},
+    private val onDolbyOutputFailure: () -> Unit = {},
     /** True while any music ("media") audio stream is running; called from media threads. */
     private val onMediaAudioChanged: (Boolean) -> Unit = {},
     /** Opt-in call echo cancellation, replacing a controllable platform canceller while available. */
@@ -247,10 +238,6 @@ class AndroidMediaSink(
     private val mtkDecoderTuningEnabled: Boolean = false,
     /** Independent opt-in: navigation requests temporary focus while the iPhone ducks audio. */
     navigationPromptAudioFocus: Boolean = false,
-    /** Serialize video startup/cleanup; takes effect with a new sink and is off by default. */
-    private val videoLifecycleGuardEnabled: Boolean = false,
-    /** On a decoder thread: the first frame a stream's own decoder shows (never a mirror's), with its output token. */
-    private val onScreenFirstFrame: (Int, Any) -> Unit = { _, _ -> },
 ) : MediaSink {
     // Each downlink publishes its own reference; a mic must match that stream and sample rate.
     private val callEchoReferences = ConcurrentHashMap<AudioStreamId, EchoReference>()
@@ -262,7 +249,6 @@ class AndroidMediaSink(
         audioFocusEnabled,
         audioFocusAutoYield,
         onAudioDiagnostic,
-        onMediaFocusChange = ::onMediaFocusChange,
     )
 
     private val navigationPromptFocus = NavigationPromptFocus(
@@ -279,12 +265,6 @@ class AndroidMediaSink(
     /** The media-key session may own Android's current focus request for this same sink. */
     fun onMediaAudioFocusChanged(change: Int) {
         audioFocusCoordinator.onExternalFocusChange(change)
-        onMediaFocusChange(change)
-    }
-
-    /** DiPlay's music focus changed, through the media-key session or the sink's own request; any thread. */
-    private fun onMediaFocusChange(change: Int) {
-        audioRenderers.values.forEach { it.onMediaFocusChanged(change) }
     }
 
     private val screenStateLock = Any()
@@ -325,11 +305,8 @@ class AndroidMediaSink(
         audioRenderers.values.forEach { it.setCallAttenuationDb(callAttenuationDb) }
     }
     private val microphoneUplinks = ConcurrentHashMap<AudioStreamId, MicrophoneUplink>()
-    /** Set by [close]; a start still queued then is dropped. */
-    @Volatile private var microphoneClosed = false
     private val audioModeLock = Any()
     private var communicationModeStream: AudioStreamId? = null
-    private var mayLeaveCommunicationMode = false // guarded by audioModeLock; see leaveCommunicationMode
     private var callSpeaker: CallSpeaker? = null // guarded by audioModeLock
     private var callFocus: AudioFocusRequestCompat? = null // guarded by audioModeLock
     private var earpieceFallbackTried = false // guarded by audioModeLock
@@ -486,12 +463,6 @@ class AndroidMediaSink(
         listeners.forEach { runCatching(it) }
     }
 
-    /** Recheck at UI dispatch time: another stream/configuration may have replaced a queued callback. */
-    // 输出版本校验，防止旧排队通知解除新等待。
-    fun isCurrentVideoFrame(type: Int, token: Any): Boolean = synchronized(videoOwnershipLock) {
-        !videoClosed && videoDecoders[type]?.frameToken === token
-    }
-
     /** True when this sink paces main-screen frames (smooth video); fixed for its lifetime. */
     val videoPacingEnabled: Boolean get() = videoPacingDelayMillis > 0
 
@@ -600,6 +571,7 @@ class AndroidMediaSink(
             if (active) activeScreenTypes.add(type) else activeScreenTypes.remove(type)
             screenStreamActiveChanged?.invoke(type, active)
         }
+        com.shilapi.xcertplay.diagnostics.HudLinkDiagnostics.onScreenStream(type, active)
     }
 
     override fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {
@@ -620,6 +592,7 @@ class AndroidMediaSink(
     }
 
     override fun audioPlayoutSample(id: AudioStreamId): Long? = audioRenderers[id]?.playoutSamples()
+    override fun onSpatialAudioFailure() = onDolbyOutputFailure()
 
     private fun updateMediaAudio(id: AudioStreamId, active: Boolean) {
         val (before, after) = synchronized(mediaAudioTypes) {
@@ -630,31 +603,21 @@ class AndroidMediaSink(
         if (before != after) onMediaAudioChanged(after)
     }
 
-    /** Covers the whole life of a voice stream, including the gaps in which a call or Siri has no downlink sound. */
-    fun hasPriorityVoiceAudio(): Boolean = microphoneUplinks.isNotEmpty() ||
-        audioRenderers.values.any { it.isPriorityVoiceStream() }
-
     /**
-     * Queues the start on [MicrophoneLifecycleWorker]: it runs after every microphone stop asked for before it, so a
-     * new call never opens a recorder or enters communication mode before the previous call has let go of both.
-     * The caller, a downlink thread inside the engine's pending-microphone bin, never waits for it.
+     * With the car's Bluetooth paused by DiPlay, BYD and tablet head units leave communication mode on the
+     * earpiece, so the call goes to the loudspeaker with the plain microphone. Not on Zeekr: its calls play on
+     * the Phone Bus either way, and the 001 firmware tunes echo and noise cancelling for the communication
+     * path (VOICE_COMMUNICATION pre-processing, voip_tx with an echo_ref input). Skipping that path there left
+     * CarPlay calls with no echo cancelling at all once the Bluetooth pause became the Zeekr default.
      */
     override fun onMicrophoneStarted(id: AudioStreamId, config: MicrophoneConfig) {
-        MicrophoneLifecycleWorker.execute { startMicrophone(id, config) }
-    }
-
-    /** On [MicrophoneLifecycleWorker]. */
-    private fun startMicrophone(id: AudioStreamId, config: MicrophoneConfig) {
-        // After close() nothing would stop it again.
-        if (microphoneClosed) return
-        // Microphone failures must not stop playback or later microphone work.
+        // This callback runs on the downlink thread; microphone failures must not stop playback.
         try {
             val speakerphoneCall = config.audioType == "telephony" && callPlaysAsMedia()
             if (config.audioType == "telephony" && !speakerphoneCall) enterCommunicationMode(id)
             val uplink = microphoneUplinks.computeIfAbsent(id) {
                 MicrophoneUplink(config, onAudioDiagnostic,
                     speakerphoneCall = speakerphoneCall,
-                    leaveCommunicationMode = { stillRecording -> leaveCommunicationMode(id, stillRecording) },
                     echoReference = if (config.audioType == TELEPHONY_AUDIO_TYPE) callEchoReferences[id] else null,
                     audioManager = audioManager)
             }
@@ -665,64 +628,33 @@ class AndroidMediaSink(
         } catch (error: Exception) {
             Log.e("xcertplay-usb", "microphone start failed stream=$id", error)
             MicrophoneCaptureStats.reportStartFailure(config, error, onAudioDiagnostic)
-            stopMicrophone(id, System.nanoTime())
+            onMicrophoneStopped(id)
         }
     }
 
-    /**
-     * Queues the stop on [MicrophoneLifecycleWorker] and returns at once. The AirPlay control thread calls this while
-     * it answers TEARDOWN, and on #1172 stopping the recorder and restoring the audio mode took about 13 s, longer than
-     * the iPhone waits for the answer.
-     */
     override fun onMicrophoneStopped(id: AudioStreamId) {
-        val queuedNs = System.nanoTime()
-        MicrophoneLifecycleWorker.execute { stopMicrophone(id, queuedNs) }
-    }
-
-    /** On [MicrophoneLifecycleWorker]; [queuedNs] is when the stop was asked for. */
-    private fun stopMicrophone(id: AudioStreamId, queuedNs: Long) {
-        val startNs = System.nanoTime()
         try {
             microphoneUplinks.remove(id)?.close()
         } finally {
-            val recorderNs = System.nanoTime()
             restoreAudioMode(id)
-            reportSlowMicrophoneStop(id, queuedNs, startNs, recorderNs, System.nanoTime())
         }
     }
-
-    /**
-     * On #1172 the audio mode once came back about 13 s after the call's last audio, and the iPhone had ended the
-     * session by then. TEARDOWN no longer waits for the stop, but a slow one still delays the next call's microphone;
-     * this line says how long the recorder and the audio mode each took, and how long the stop waited behind earlier
-     * microphone work.
-     */
-    private fun reportSlowMicrophoneStop(id: AudioStreamId, queuedNs: Long, startNs: Long, recorderNs: Long, endNs: Long) {
-        if (endNs - startNs < SLOW_MICROPHONE_STOP_NS) return
-        val line = "Audio: slow microphone stop elapsedMs=${(endNs - startNs) / 1_000_000} " +
-            "recorderMs=${(recorderNs - startNs) / 1_000_000} modeMs=${(endNs - recorderNs) / 1_000_000} " +
-            "queuedMs=${(startNs - queuedNs) / 1_000_000} stream=$id"
-        Log.w("xcertplay-usb", line)
-        runCatching { onAudioDiagnostic(line) }
-    }
-
-    /** Waits until the microphone work queued before this call has run; for tests. */
-    internal fun awaitMicrophoneWork(timeoutMillis: Long = 5_000L): Boolean =
-        MicrophoneLifecycleWorker.runAndWait(timeoutMillis)
 
     /**
      * A call plays on the media output, without Android's call mode, while DiPlay has paused the car Bluetooth (no
      * SCO), or when the driver chose it for a head unit whose call path stays silent although music plays (#1198,
      * #1214). The car's phone audio state needs the call mode, so it overrides the driver's choice.
-     *
-     * Not for the paused Bluetooth on Zeekr: its calls play on the Phone Bus either way, and the 001 firmware tunes
-     * echo and noise cancelling for the communication path (VOICE_COMMUNICATION pre-processing, voip_tx with an
-     * echo_ref input). Skipping that path there left CarPlay calls with no echo cancelling at all.
      */
-    private fun callPlaysAsMedia(): Boolean =
-        (!com.shilapi.xcertplay.SharedEdition.ZEEKR &&
-            appContext != null && BydBluetoothSuspend.isSuspendedByUs(appContext)) ||
+    // Zeekr: a call stays a call (voice-communication path, the car's echo cancelling) while ZeePlay has
+    // the car Bluetooth paused; the paused-Bluetooth speakerphone leaves the far end hearing its own echo.
+    private fun callPlaysAsMedia(): Boolean {
+        // Zeekr: its calls play on the Phone Bus either way, and the 001 firmware tunes echo and noise
+        // cancelling for the voice-communication path only. The plain-MIC speakerphone choice would go
+        // out with no canceller at all (see onMicrophoneStarted), so Zeekr never takes it.
+        if (com.shilapi.xcertplay.SharedEdition.ZEEKR) return false
+        return appContext != null && BydBluetoothSuspend.isSuspendedByUs(appContext) ||
             (runCatching(callMediaOutput).getOrDefault(false) && !PhoneAudioRoute.carPlayCallsUseCarAudio())
+    }
 
     private fun enterCommunicationMode(id: AudioStreamId) {
         val manager = audioManager ?: return
@@ -735,8 +667,6 @@ class AndroidMediaSink(
             earpieceFallbackTried = false
             val speakerRequested = runCatching(callSpeakerphone).getOrDefault(false)
             if (speakerRequested) callSpeaker = CallSpeaker.on(manager)
-            // Zeekr calls play on the Phone Bus and need this path for its echo cancelling and call focus.
-            mayLeaveCommunicationMode = !com.shilapi.xcertplay.SharedEdition.ZEEKR && before == AudioManager.MODE_NORMAL && !speakerRequested
             val focusResult = if (com.shilapi.xcertplay.SharedEdition.ZEEKR) requestCallFocus(manager) else null
             Log.i("xcertplay-usb", "audio mode $before -> ${manager.mode} for telephony stream=$id")
             // The report, not just logcat: a head unit left in the voice path plays no media,
@@ -779,33 +709,10 @@ class AndroidMediaSink(
         val line = synchronized(audioModeLock) {
             if (communicationModeStream != id || callSpeaker != null || earpieceFallbackTried) return
             earpieceFallbackTried = true
-            mayLeaveCommunicationMode = false
             callSpeaker = CallSpeaker.on(manager)
             "Audio: call routed to the earpiece; loudspeaker=${callSpeaker != null} stream=$id"
         }
         runCatching { onAudioDiagnostic(line) }
-    }
-
-    /**
-     * Ends communication mode in the middle of the call [id], whose microphone only records silence in it (#1172), and
-     * returns whether the mode read back is normal. Only this call's own mode: not one that was already on when the
-     * call began, such as for a call on the car's own phone, and not on a device that needs the mode to play the call
-     * on its loudspeaker. [stillRecording] is false once the call's stream ended: its capture thread can outlive it,
-     * and by then the mode can belong to the next call, which has the same [id].
-     */
-    private fun leaveCommunicationMode(id: AudioStreamId, stillRecording: () -> Boolean): Boolean {
-        val manager = audioManager ?: return false
-        val left = synchronized(audioModeLock) {
-            if (communicationModeStream != id || !mayLeaveCommunicationMode || !stillRecording()) return false
-            // Reports the mode it reads back.
-            restoreAudioMode(id)
-            val normal = runCatching { manager.mode == AudioManager.MODE_NORMAL }.getOrDefault(false)
-            // Another process holds the mode, or Android refused the change: try again when the call ends.
-            if (!normal) communicationModeStream = id
-            normal
-        }
-        runCatching { onAudioDiagnostic("Audio: call microphone silent, communication mode left=$left stream=$id") }
-        return left
     }
 
     private fun restoreAudioMode(id: AudioStreamId?) {
@@ -865,25 +772,12 @@ class AndroidMediaSink(
         callEchoReferences.clear()
         val hadMedia = synchronized(mediaAudioTypes) { mediaAudioTypes.isNotEmpty().also { mediaAudioTypes.clear() } }
         if (hadMedia) onMediaAudioChanged(false)
-        closeMicrophones()
-    }
-
-    /**
-     * Stops every microphone and gives the audio mode back after the microphone work already queued, and waits a
-     * bounded time for that. If the wait runs out it still happens, in order: the next sink's microphone work queues
-     * behind it on the same worker.
-     */
-    private fun closeMicrophones() {
-        microphoneClosed = true
-        val done = MicrophoneLifecycleWorker.runAndWait(CLOSE_MICROPHONE_WAIT_MILLIS) {
-            try {
-                microphoneUplinks.values.forEach(MicrophoneUplink::close)
-            } finally {
-                microphoneUplinks.clear()
-                restoreAudioMode(null)
-            }
+        try {
+            microphoneUplinks.values.forEach(MicrophoneUplink::close)
+        } finally {
+            microphoneUplinks.clear()
+            restoreAudioMode(null)
         }
-        if (!done) Log.w("xcertplay-usb", "sink closed; microphone stop still running after ${CLOSE_MICROPHONE_WAIT_MILLIS}ms")
     }
 
     private fun videoDecoder(type: Int): VideoDecoder = synchronized(videoOwnershipLock) {
@@ -907,11 +801,6 @@ class AndroidMediaSink(
         report = { videoDiagnosticHandlers[type]?.invoke(it) },
         statsLabel = statsLabel,
         onExit = ::onVideoDecoderExit,
-        // 只允许当前显示解码器发出首帧通知，排除镜像。
-        onFirstFrame = { worker, token ->
-            val current = synchronized(videoOwnershipLock) { !videoClosed && videoDecoders[type] === worker }
-            if (current && statsLabel == null) onScreenFirstFrame(type, token)
-        },
         // Only the main screen goes to the host's SurfaceView; mirrors and the cluster keep their path.
         pacingDelayNanos = if (type == MAIN_SCREEN_TYPE && statsLabel == null) videoPacingDelayMillis * 1_000_000L else 0L,
         operatingRate = videoOperatingRate(type, statsLabel, mainVideoFrameRate),
@@ -921,8 +810,6 @@ class AndroidMediaSink(
         // Keep the experimental MTK mode on the main CarPlay picture only. Mirrors and the
         // cluster have separate timing and must retain their established decoder configuration.
         mtkDecoderTuningEnabled = mtkDecoderTuningEnabled && type == MAIN_SCREEN_TYPE && statsLabel == null,
-        // The same opt-in applies to every video worker: main screen, mirrors and the cluster.
-        lifecycleGuardEnabled = videoLifecycleGuardEnabled,
     ).also { if (startImmediately) it.start() }
 
     @Synchronized
@@ -953,6 +840,7 @@ class AndroidMediaSink(
             speakerphoneCall = format.audioType == "telephony" && callPlaysAsMedia(),
             echoReference = echoReference,
             voiceFilter = callVoiceFilter && format.audioType == TELEPHONY_AUDIO_TYPE,
+            onDolbyOutputFailure = onDolbyOutputFailure,
         ).also {
             if (format.audioType == TELEPHONY_AUDIO_TYPE) it.callBufferMillis = callBufferMillis
             it.readMusicVolume = ::readMusicVolume
@@ -979,9 +867,6 @@ class AndroidMediaSink(
 
     private companion object {
         const val TELEPHONY_AUDIO_TYPE = "telephony"
-        const val SLOW_MICROPHONE_STOP_NS = 1_000_000_000L
-        /** How long [close] waits for the microphones to stop; see [closeMicrophones]. */
-        const val CLOSE_MICROPHONE_WAIT_MILLIS = 2_000L
     }
 }
 
@@ -1115,7 +1000,7 @@ internal const val PICTURE_ORDER_PARAMETER = "vendor.qti-ext-dec-picture-order.e
 
 /** Serial MediaCodec video decoder: one worker owns configure and frame feeding. */
 private class VideoDecoder(
-    streamType: Int,
+    private val streamType: Int,
     surface: Surface?,
     private val width: Int,
     private val height: Int,
@@ -1126,7 +1011,6 @@ private class VideoDecoder(
     pacingDelayNanos: Long = 0L,
     /** Called on the worker as its last step, after it has released its codec. */
     private val onExit: (VideoDecoder) -> Unit = {},
-    private val onFirstFrame: (VideoDecoder, Any) -> Unit = { _, _ -> },
     operatingRate: Int = 0,
     /** Set [vendorLowLatencyKeys] on the tuned configure attempts. */
     private val vendorLowLatency: Boolean = false,
@@ -1141,7 +1025,6 @@ private class VideoDecoder(
      */
     private val framesAtOnce: Boolean = false,
     private val mtkDecoderTuningEnabled: Boolean = false,
-    private val lifecycleGuardEnabled: Boolean = false,
 ) : Closeable {
     private val pacer = FramePacer()
     private val pacingDelay = if (pacingDelayNanos > 0) PacingDelay(pacingDelayNanos) else null
@@ -1164,17 +1047,11 @@ private class VideoDecoder(
     private val queue = VideoDecodeQueue()
     @Volatile private var running = true
     @Volatile private var decoder: MediaCodec? = null
-    // Lifecycle guard only: the label for its reports and the time of the next admission attempt.
-    private val lifecycleLabel = "$streamType/${statsLabel ?: "display"}"
-    private var nextLifecycleAttemptNs = 0L
-    private var lifecycleConfigPending = false
-    // An opaque version for each output configuration.
-    @Volatile var frameToken: Any = Any()
-        private set
     private var outputSurface: Surface? = surface
     private var parking: ParkingOutput? = null
     private var lastConfig: VideoJob.Config? = null
     @Volatile private var renderedFrameLogged = false
+    private var lastPresentationNs = 0L
     // The operating rate still asked for, dropped for this stream once a decoder refuses it; and the rate
     // the current codec was configured with.
     private var operatingRate = operatingRate
@@ -1196,6 +1073,8 @@ private class VideoDecoder(
     private var failureReports = 0
     private val referenceChain = VideoReferenceChain()
     private val backlogRecovery = VideoBacklogRecovery()
+    @Volatile private var lastDecoderOutputNs = 0L
+    @Volatile private var surfaceCallbackEnabled = false
     private var lastKeyFrameRequestNs = 0L
     // The main screen keeps the historical log format; other screens are labelled.
     private val stats = VideoStats(statsLabel ?: if (streamType == MAIN_SCREEN_TYPE) "" else " stream=$streamType")
@@ -1234,7 +1113,7 @@ private class VideoDecoder(
     }
 
     fun submit(nalus: ByteArray, senderNanos: Long = 0L, arrivalNanos: Long = 0L) {
-        stats.onReceived(nalus.size, senderNanos, arrivalNanos)
+        stats.onReceived(nalus.size)
         liveReceived.incrementAndGet()
         // Pacing runs on the worker, in queue order: callbacks of a replaced stream may still deliver here.
         queue.offer(VideoJob.Frame(nalus, senderNanos = senderNanos, arrivalNanos = arrivalNanos))
@@ -1401,22 +1280,9 @@ private class VideoDecoder(
     }
 
     private fun configureDecoder(config: VideoJob.Config) {
-        // With the guard, a reconfiguration waits for admission before it releases the current codec.
-        if (lifecycleGuardEnabled && (!running || System.nanoTime() < nextLifecycleAttemptNs)) {
-            // A configuration that arrives during the pause replaces the deferred one: the retry uses the newest.
-            val pending = lastConfig
-            if (running && (pending == null || pending.codec != config.codec ||
-                    !pending.codecData.contentEquals(config.codecData))) {
-                lastConfig = config
-                lifecycleConfigPending = true
-                referenceChain.reset()
-                queue.discardCurrentChain()
-            }
-            return
-        }
         val previous = lastConfig
         if (
-            decoder != null && !lifecycleConfigPending &&
+            decoder != null &&
             previous?.codec == config.codec &&
             previous.codecData.contentEquals(config.codecData)
         ) {
@@ -1428,105 +1294,108 @@ private class VideoDecoder(
         }
         lastConfig = config
         duplicateConfigLogged = false
-        val gate = VideoCodecLifecycleGuard.process
-        val lease = if (lifecycleGuardEnabled) gate.startup("video-startup $lifecycleLabel", { running }) else null
-        if (lifecycleGuardEnabled && lease == null) {
-            lifecycleConfigPending = true
-            referenceChain.reset()
-            queue.discardCurrentChain()
-            nextLifecycleAttemptNs = System.nanoTime() + 1_000_000_000L
-            report("video lifecycle admission deferred; ${gate.blockedPhase().orEmpty()}")
-            return
+        releaseDecoder()
+        referenceChain.reset()
+        val surface = outputSurface ?: return
+        val codec = config.codec
+        val codecData = config.codecData
+        val mime = if (codec == VideoCodec.H265) MediaFormat.MIMETYPE_VIDEO_HEVC
+        else MediaFormat.MIMETYPE_VIDEO_AVC
+        val csd = if (codec == VideoCodec.H265) {
+            MediaCodecSupport.hevcCodecSpecificData(codecData).takeIf { it.isNotEmpty() }
+                ?.let { listOf(it) } ?: emptyList()
+        } else {
+            val (sps, pps) = MediaCodecSupport.avcParameterSets(codecData)
+            listOfNotNull(
+                sps.takeIf { it.isNotEmpty() }?.let { START_CODE + it },
+                pps.takeIf { it.isNotEmpty() }?.let { START_CODE + it },
+            )
         }
-        lifecycleConfigPending = false
-        try {
-            releaseDecoder(lease)
-            referenceChain.reset()
-            val surface = outputSurface ?: return
-            val codec = config.codec
-            val codecData = config.codecData
-            val mime = if (codec == VideoCodec.H265) MediaFormat.MIMETYPE_VIDEO_HEVC
-            else MediaFormat.MIMETYPE_VIDEO_AVC
-            val csd = if (codec == VideoCodec.H265) {
-                MediaCodecSupport.hevcCodecSpecificData(codecData).takeIf { it.isNotEmpty() }
-                    ?.let { listOf(it) } ?: emptyList()
-            } else {
-                val (sps, pps) = MediaCodecSupport.avcParameterSets(codecData)
-                listOfNotNull(
-                    sps.takeIf { it.isNotEmpty() }?.let { START_CODE + it },
-                    pps.takeIf { it.isNotEmpty() }?.let { START_CODE + it },
-                )
+        val requestedRate = operatingRate
+        val atOnce = framesAtOnce && codec == VideoCodec.H264
+        val requestedMtkCodec2 = if (mtkDecoderTuningEnabled && !lowLatencyDecoderRefused) {
+            MtkDecoderTuning.codec2LowLatencyDecoderName(mime)
+        } else null
+        val requestedLowLatency = requestedMtkCodec2
+            ?: if (atOnce && !lowLatencyDecoderRefused) findLowLatencyDecoder(mime) else null
+        val requestedMtkMode = if (mtkDecoderTuningEnabled &&
+            MtkDecoderTuning.legacyAcodecDecoderName(mime) != null) maximumMtkMode else MtkDecoderMode.NONE
+        var configured: ConfiguredVideoDecoder? = null
+        var used: DecoderAttempt? = null
+        for (attempt in videoDecoderAttempts(
+            requestedRate,
+            softwareDecoderName(mime),
+            requestedLowLatency,
+            requestedMtkMode,
+        )) {
+            configured = tryConfigure(mime, csd, surface, attempt, atOnce)
+            if (configured != null) { used = attempt; break }
+        }
+        if (configured == null) {
+            queue.discardCurrentChain()
+            report("decoder configuration failed mime=$mime size=${width}x$height")
+        }
+        if (nextOperatingRate(requestedRate, used) != requestedRate) dropOperatingRate("refused at configure")
+        if (nextLowLatencyDecoder(requestedLowLatency, used) != requestedLowLatency) {
+            report("low-latency decoder $requestedLowLatency dropped: refused at configure")
+            lowLatencyDecoderRefused = true
+        }
+        renderedFrameLogged = false
+        lastPresentationNs = 0L
+        submittedFrameLogged = false
+        synchronized(outputLock) {
+            decoder = configured?.codec
+            outputLock.notifyAll()
+        }
+        configuredRate = used?.operatingRate ?: 0
+        configuredMtkMode = configured?.mtkMode ?: MtkDecoderMode.NONE
+        configuredMtkCodec2LowLatency = configured != null && requestedMtkCodec2 != null &&
+            configured.codecName.equals(requestedMtkCodec2, ignoreCase = true)
+        if (configured != null && MtkDecoderTuning.supportsLegacyAcodecKeys(configured.codecName) &&
+            configuredMtkMode.ordinal < requestedMtkMode.ordinal) {
+            report("MTK decoder tuning fell back at configure from=${requestedMtkMode.diagnosticName} " +
+                "to=${configuredMtkMode.diagnosticName}")
+            maximumMtkMode = configuredMtkMode
+        }
+        if (configured != null) {
+            val rate = if (requestedRate > 0) " operatingRate=$configuredRate" else ""
+            val lowLatency = if (vendorLowLatency) " vendorLowLatency=$configuredVendorLowLatency" else ""
+            val output = if (outputThread != null) " outputThread=true" else ""
+            val atOnceReport = if (atOnce) " lowLatency=$startedLowLatency pictureOrder=$startedPictureOrder" else ""
+            val mtk = when {
+                configuredMtkCodec2LowLatency -> " mtkTuning=codec2-low-latency"
+                MtkDecoderTuning.isDecoderName(configured.codecName) ->
+                    " mtkTuning=${configuredMtkMode.diagnosticName}"
+                else -> ""
             }
-            val requestedRate = operatingRate
-            val atOnce = framesAtOnce && codec == VideoCodec.H264
-            val requestedMtkCodec2 = if (mtkDecoderTuningEnabled && !lowLatencyDecoderRefused) {
-                MtkDecoderTuning.codec2LowLatencyDecoderName(mime)
+            // Diagnostic snapshot only: what this decoder advertises, once per configure.
+            val capabilities = runCatching {
+                configured.codec.codecInfo.getCapabilitiesForType(mime)
+            }.getOrNull()
+            val hardware = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching { configured.codec.codecInfo.isHardwareAccelerated }.getOrNull()
             } else null
-            val requestedLowLatency = requestedMtkCodec2
-                ?: if (atOnce && !lowLatencyDecoderRefused) findLowLatencyDecoder(mime) else null
-            val requestedMtkMode = if (mtkDecoderTuningEnabled &&
-                MtkDecoderTuning.legacyAcodecDecoderName(mime) != null) maximumMtkMode else MtkDecoderMode.NONE
-            var configured: ConfiguredVideoDecoder? = null
-            var used: DecoderAttempt? = null
-            for (attempt in videoDecoderAttempts(
-                requestedRate,
-                softwareDecoderName(mime),
-                requestedLowLatency,
-                requestedMtkMode,
-            )) {
-                configured = tryConfigure(mime, csd, surface, attempt, atOnce, lease)
-                if (configured != null) { used = attempt; break }
-            }
-            if (configured == null) {
-                queue.discardCurrentChain()
-                report("decoder configuration failed mime=$mime size=${width}x$height")
-            }
-            if (lifecycleGuardEnabled && System.nanoTime() < nextLifecycleAttemptNs) {
-                lifecycleConfigPending = true
-                return
-            }
-            if (nextOperatingRate(requestedRate, used) != requestedRate) dropOperatingRate("refused at configure")
-            if (nextLowLatencyDecoder(requestedLowLatency, used) != requestedLowLatency) {
-                report("low-latency decoder $requestedLowLatency dropped: refused at configure")
-                lowLatencyDecoderRefused = true
-            }
-            renderedFrameLogged = false
-            submittedFrameLogged = false
-            synchronized(outputLock) {
-                decoder = configured?.codec
-                outputLock.notifyAll()
-            }
-            configuredRate = used?.operatingRate ?: 0
-            configuredMtkMode = configured?.mtkMode ?: MtkDecoderMode.NONE
-            configuredMtkCodec2LowLatency = configured != null && requestedMtkCodec2 != null &&
-                configured.codecName.equals(requestedMtkCodec2, ignoreCase = true)
-            if (configured != null && MtkDecoderTuning.supportsLegacyAcodecKeys(configured.codecName) &&
-                configuredMtkMode.ordinal < requestedMtkMode.ordinal) {
-                report("MTK decoder tuning fell back at configure from=${requestedMtkMode.diagnosticName} " +
-                    "to=${configuredMtkMode.diagnosticName}")
-                maximumMtkMode = configuredMtkMode
-            }
-            if (configured != null) {
-                val rate = if (requestedRate > 0) " operatingRate=$configuredRate" else ""
-                val lowLatency = if (vendorLowLatency) " vendorLowLatency=$configuredVendorLowLatency" else ""
-                val output = if (outputThread != null) " outputThread=true" else ""
-                val atOnceReport = if (atOnce) " lowLatency=$startedLowLatency pictureOrder=$startedPictureOrder" else ""
-                val mtk = when {
-                    configuredMtkCodec2LowLatency -> " mtkTuning=codec2-low-latency"
-                    MtkDecoderTuning.isDecoderName(configured.codecName) ->
-                        " mtkTuning=${configuredMtkMode.diagnosticName}"
-                    else -> ""
-                }
-                // A report then shows that the guard was on; the line is unchanged with it off.
-                val guard = if (lifecycleGuardEnabled) " lifecycleGuard=true" else ""
-                report("decoder=${configured.codecName} mime=$mime size=${width}x$height" +
-                    "$rate$lowLatency$output$atOnceReport$mtk$guard")
-                Log.i(
-                    TAG,
-                    "video decoder configured name=${configured.codecName} mime=$mime size=${width}x$height$mtk",
+            val fpsRange = runCatching { capabilities?.videoCapabilities?.supportedFrameRates }.getOrNull()
+            if (streamType == MAIN_SCREEN_TYPE) {
+                com.shilapi.xcertplay.diagnostics.ProbeDiagnostics.decoderSnapshot(
+                    name = configured.codecName,
+                    mime = mime,
+                    width = width,
+                    height = height,
+                    hardware = hardware,
+                    fpsLower = fpsRange?.lower,
+                    fpsUpper = fpsRange?.upper,
+                    operatingRate = configuredRate,
                 )
             }
-        } finally { lease?.close() }
+            report("decoder=${configured.codecName} mime=$mime size=${width}x$height" +
+                "$rate$lowLatency$output$atOnceReport$mtk" +
+                " hardware=${hardware ?: "unknown"} supportedFps=${fpsRange?.lower ?: "?"}..${fpsRange?.upper ?: "?"}")
+            Log.i(
+                TAG,
+                "video decoder configured name=${configured.codecName} mime=$mime size=${width}x$height$mtk",
+            )
+        }
     }
 
     private fun dropOperatingRate(reason: String) {
@@ -1579,10 +1448,7 @@ private class VideoDecoder(
         attempt: DecoderAttempt,
         /** Ask for [PICTURE_ORDER_PARAMETER] when the decoder lists it ([framesAtOnce], H.264). */
         atOnce: Boolean = false,
-        /** The guard lease [configureDecoder] already holds; a second admission would wait on itself. */
-        lease: VideoCodecLifecycleGuard.Lease? = null,
     ): ConfiguredVideoDecoder? {
-        if (lifecycleGuardEnabled && (!running || System.nanoTime() < nextLifecycleAttemptNs)) return null
         var candidate: MediaCodec? = null
         var mtkMode = MtkDecoderMode.NONE
         var codecName = attempt.codecName ?: "default"
@@ -1590,11 +1456,8 @@ private class VideoDecoder(
         var phaseStartNs = System.nanoTime()
         val startedNs = phaseStartNs
         return try {
-            // Between native phases: stop when the worker closed or a phase overran. A blocked call cannot be cancelled.
-            lease?.phase("create") { running }
-            val codec = attempt.codecName?.let { MediaCodec.createByCodecName(it) } ?: createDecoder(mime) { lease?.phase("create") { running } }
+            val codec = attempt.codecName?.let { MediaCodec.createByCodecName(it) } ?: createDecoder(mime)
             candidate = codec
-            lease?.phase("configure") { running }
             val createdName = runCatching { codec.name }.getOrNull().orEmpty()
             codecName = createdName.ifEmpty { codecName }
             mtkMode = appliedMtkDecoderMode(attempt.mtkMode, createdName)
@@ -1612,28 +1475,24 @@ private class VideoDecoder(
             codec.configure(format, surface, null, 0)
             phase = "start"
             phaseStartNs = System.nanoTime()
-            lease?.phase("start") { running }
             codec.start()
-            lease?.phase("publish") { running }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) runCatching {
+                codec.setOnFrameRenderedListener({ owner, _, _ ->
+                    if (owner === decoder && surfaceCallbackEnabled) stats.onSurfaceCallback()
+                }, Handler(Looper.getMainLooper()))
+            }
             startedLowLatency = lowLatency
             startedPictureOrder = pictureOrder
             val configuredName = runCatching { codec.name }.getOrNull().orEmpty()
                 .ifEmpty { createdName }
                 .ifEmpty { attempt.codecName ?: "default" }
-            lease?.phase("ready") { running }
             ConfiguredVideoDecoder(codec, configuredName, mtkMode)
-        } catch (error: Throwable) {
-            // Preserve the default path; opt-in ownership also cleans up a fatal startup failure.
-            if (error !is Exception && !lifecycleGuardEnabled) throw error
+        } catch (error: Exception) {
             val phaseMs = (System.nanoTime() - phaseStartNs) / 1_000_000
             val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000
-            if (error is VideoCodecLifecycleGuard.StartupAborted) nextLifecycleAttemptNs = System.nanoTime() + 1_000_000_000L
-            // Cleanup is permitted even when the worker was closed between startup phases.
-            lease?.cleanupPhase("candidate-release")
             runCatching { candidate?.release() }.onFailure {
                 Log.w(TAG, "video decoder candidate release failed name=$codecName", it)
             }
-            if (error !is Exception) throw error
             reportFailure("stage=configure phase=$phase phaseMs=$phaseMs elapsedMs=$elapsedMs " +
                 "tuned=${attempt.tuned} operatingRate=${attempt.operatingRate} " +
                 "mtkTuning=${mtkMode.diagnosticName} mime=$mime", error)
@@ -1677,8 +1536,7 @@ private class VideoDecoder(
         }?.name
     }
 
-    // [beforeFactory] runs before each factory call, so the guard checks between the fallbacks too.
-    private fun createDecoder(mime: String, beforeFactory: () -> Unit = {}): MediaCodec {
+    private fun createDecoder(mime: String): MediaCodec {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
             mime == MediaFormat.MIMETYPE_VIDEO_HEVC &&
             preferSoftwareHevcDecoder
@@ -1687,7 +1545,6 @@ private class VideoDecoder(
                 !it.isEncoder && it.isSoftwareOnly && mime in it.supportedTypes
             }
             if (software != null) {
-                beforeFactory()
                 try {
                     return MediaCodec.createByCodecName(software.name)
                 } catch (error: Exception) {
@@ -1695,7 +1552,6 @@ private class VideoDecoder(
                 }
             }
         }
-        beforeFactory()
         return MediaCodec.createDecoderByType(mime)
     }
 
@@ -1774,9 +1630,7 @@ private class VideoDecoder(
             requestKeyFrameIfDue()
             return
         }
-        // A deferred configuration is applied only once admitted: the old codec must not get the new stream.
-        if (decoder == null || lifecycleConfigPending) configureDecoder(config)
-        if (lifecycleConfigPending) return
+        if (decoder == null) configureDecoder(config)
         val codec = decoder ?: return
         // A slow rebuild must not immediately restart on its obsolete triggering IDR.
         if (referenceChain.needsKeyFrame && VideoRecoveryFrameAge.isObsolete(
@@ -1797,6 +1651,7 @@ private class VideoDecoder(
         val index = DecoderInputPump.acquire(
             running = { running }, drain = { if (outputThread == null) drainOutput(codec) },
             dequeue = { codec.dequeueInputBuffer(INPUT_TIMEOUT_US) },
+            lastOutputNs = { lastDecoderOutputNs }, onInputWait = stats::onInputWait,
         )
         if (index < 0) {
             dropMtkTuning("video decoder input stalled")
@@ -1831,6 +1686,7 @@ private class VideoDecoder(
                 queuedSlot = (queuedSlot + 1) % queuedPresentationUs.size
             }
             codec.queueInputBuffer(index, 0, annexB.size, presentationUs, 0)
+            stats.onQueued()
             referenceChain.onQueued()
         } else {
             recover("video frame exceeded codec input capacity")
@@ -1841,7 +1697,7 @@ private class VideoDecoder(
 
     private fun recover(reason: String) {
         Log.w(TAG, "Video recovery: $reason; waiting for keyframe")
-        stats.onRecovery()
+        stats.onRecovery(reason)
         report("recovery: $reason; waiting for keyframe")
         // Recreate with codec-specific data: flush can discard CSD before the first output.
         releaseDecoder()
@@ -1873,11 +1729,14 @@ private class VideoDecoder(
             index == MediaCodec.INFO_TRY_AGAIN_LATER -> return false
             index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> logOutputFormat(codec.outputFormat)
             index >= 0 -> {
+                stats.onDequeued()
                 val render = outputSurface != null
                 // Parked output goes to the offscreen consumer: it keeps the codec's state, but it is
                 // not shown, so it is neither paced nor counted.
                 val shown = render && outputSurface !== parking?.surface
                 val now = System.nanoTime()
+                lastDecoderOutputNs = now
+                surfaceCallbackEnabled = shown
                 val slot = queuedSlotOf(info.presentationTimeUs)
                 val queued = if (slot >= 0) queuedAtNanos[slot] else 0L
                 val heldOverGap = queued in 1 until resumedAtNanos
@@ -1895,21 +1754,24 @@ private class VideoDecoder(
                     stats.onPacingDelay(delay.nanos)
                     localNs + delay.nanos
                 } else 0L
-                val scheduled = targetNs - now in 1..MAX_PACING_AHEAD_NS
-                if (scheduled) {
+                val catchUp = shown && streamType == MAIN_SCREEN_TYPE && delay == null &&
+                    queue.canSkipPresentation(now, lastPresentationNs)
+                if (catchUp) {
+                    codec.releaseOutputBuffer(index, false)
+                    stats.onCatchUpDrop()
+                } else if (targetNs - now in 1..MAX_PACING_AHEAD_NS) {
                     codec.releaseOutputBuffer(index, targetNs)
                 } else {
                     if (shown && delay != null && !heldOverGap && !pauseHeld) stats.onLate()
                     codec.releaseOutputBuffer(index, render)
                 }
-                if (shown) {
-                    stats.onRendered(if (scheduled) targetNs else now)
+                if (shown && !catchUp) {
+                    lastPresentationNs = now
+                    stats.onRendered()
                     liveRendered.incrementAndGet()
                 }
-                if (shown && !renderedFrameLogged) {
+                if (shown && !catchUp && !renderedFrameLogged) {
                     renderedFrameLogged = true
-                    // 将首帧与其输出版本一起交给等待页。
-                    onFirstFrame(this, frameToken)
                     report("first frame rendered")
                     Log.i(TAG, "video decoder rendered first frame bytes=${info.size}")
                 }
@@ -1921,6 +1783,11 @@ private class VideoDecoder(
     }
 
     private fun logOutputFormat(format: MediaFormat) {
+        val codedW = format.intOrNull(MediaFormat.KEY_WIDTH) ?: 0
+        val codedH = format.intOrNull(MediaFormat.KEY_HEIGHT) ?: 0
+        if (codedW > 0 && codedH > 0) {
+            com.shilapi.xcertplay.diagnostics.HudLinkDiagnostics.onScreenDimensions(streamType, codedW, codedH)
+        }
         report("output format requested=${width}x${height} " +
             "coded=${format.intOrNull(MediaFormat.KEY_WIDTH)}x${format.intOrNull(MediaFormat.KEY_HEIGHT)} " +
             "crop=${format.intOrNull("crop-left")},${format.intOrNull("crop-top")}," +
@@ -1949,19 +1816,15 @@ private class VideoDecoder(
     }
 
     // Worker only; [outputLock] orders it against the output thread.
-    private fun releaseDecoder() = releaseDecoder(heldLease = null)
-
-    /** [heldLease]: the guard lease of a caller that is already admitted, reused instead of a second admission. */
-    private fun releaseDecoder(heldLease: VideoCodecLifecycleGuard.Lease?) {
+    private fun releaseDecoder() {
         backlogRecovery.reset()
+        stats.onDecoderReset()
         val codec: MediaCodec?
         synchronized(outputLock) {
             codec = decoder
             decoder = null
             // A failure reported for this codec must not retire its replacement.
             outputFailure = null
-            // 在输出锁下使旧配置首帧通知失效。
-            frameToken = Any()
             // The output thread returns from dequeueOutputBuffer within its timeout and then sees no codec.
             awaitNotDequeuing(codec)
         }
@@ -1969,22 +1832,16 @@ private class VideoDecoder(
         configuredMtkMode = MtkDecoderMode.NONE
         configuredMtkCodec2LowLatency = false
         if (codec != null) {
-            // The codec stays owned until its cleanup is admitted; a held lease is reused, not taken again.
-            val lease = heldLease ?: if (lifecycleGuardEnabled) VideoCodecLifecycleGuard.process.cleanup("video-cleanup $lifecycleLabel") else null
             try {
-                lease?.cleanupPhase("stop")
-                try {
-                    codec.stop()
-                } catch (_: Exception) {
-                    // Best effort.
-                }
-                lease?.cleanupPhase("release")
-                try {
-                    codec.release()
-                } catch (_: Exception) {
-                    // Best effort.
-                }
-            } finally { if (heldLease == null) lease?.close() }
+                codec.stop()
+            } catch (_: Exception) {
+                // Best effort.
+            }
+            try {
+                codec.release()
+            } catch (_: Exception) {
+                // Best effort.
+            }
         }
     }
 
@@ -2069,14 +1926,33 @@ private class AudioRenderer(
     /** Receives the played call audio so the call microphone can cancel its echo. */
     private val echoReference: EchoReference? = null,
     voiceFilter: Boolean = false,
+    private val onDolbyOutputFailure: () -> Unit = {},
 ) : Closeable {
     private data class AudioPacket(val rtp: ByteArray, val sample: Int, val arrivedNs: Long) {
         /** Packets Wi-Fi lost right before this one, by sequence number. */
         var lostBefore = 0
     }
 
-    private val pcmChannels = if (format.channels >= 2) 2 else 1
+    private var pcmChannels = if (format.spatialChannelMask != null) format.channels else if (format.channels >= 2) 2 else 1
+    private var dolbyPcmMask: Int? = null
+    private var apacStereoFold: ApacStereoFold? = null
+    private class SpatialWriteRejected(val writtenFrames: Int, message: String, cause: Throwable? = null) :
+        IllegalStateException(message, cause)
     private val voiceFilter = if (voiceFilter && format.sampleRate > 0) VoiceFilter(format.sampleRate, pcmChannels) else null
+    private val zeekrEq = if (format.sampleRate > 0) {
+        ZeekrEqProcessor(
+            sampleRate = format.sampleRate,
+            enabled = ZeekrEqProcessor.defaultEnabled,
+            preset = ZeekrEqProcessor.defaultPreset,
+        )
+    } else null
+    // Locked at AudioTrack creation so mid-stream preference changes only apply on the next track.
+    private var activeUpmixMode = SurroundUpmixer.Mode.OFF
+    private var upmixFallbackToStereo = false
+    private var upmixer: SurroundUpmixer? = null
+    private var upmixInScratch = ShortArray(0)
+    private var upmixOutScratch = ShortArray(0)
+    private var upmixBytesScratch = ByteArray(0)
 
     private var trackAttributes: AudioAttributes? = null
     private var mappedChannel: AudioChannel? = null
@@ -2135,12 +2011,21 @@ private class AudioRenderer(
     private val packetsDiscardedTotal = AtomicInteger()
     private val lastArrivalNs = AtomicLong()
     private val maxArrivalGapMs = AtomicLong()
-    private val frameBytes = if (format.channels >= 2) 4 else 2
+    private val frameBytes get() = pcmChannels * 2
+    private val outputChannels: Int
+        get() = if (activeUpmixMode != SurroundUpmixer.Mode.OFF) activeUpmixMode.channels else pcmChannels
+    private val outputFrameBytes: Int get() = outputChannels * 2
+    private val prebufferWriteChunkBytes: Int
+        get() = if (activeUpmixMode != SurroundUpmixer.Mode.OFF) {
+            (PREBUFFER_WRITE_CHUNK_BYTES / frameBytes.coerceAtLeast(1)).coerceAtLeast(1) * outputFrameBytes
+        } else {
+            PREBUFFER_WRITE_CHUNK_BYTES
+        }
     private var totalWrittenFrames = 0L
     private val ambientMedia = AmbientMusicActivityPolicy.acceptsAudio(format.audioType, format.payloadType)
     private var ambientEnvelope = AmbientMusicEnvelope()
-    private val ambientBass = AmbientMusicBassAnalyzer(format.sampleRate, pcmChannels)
-    private val ambientBands = AmbientMusicBandAnalyzer(format.sampleRate, pcmChannels)
+    private var ambientBass = AmbientMusicBassAnalyzer(format.sampleRate, pcmChannels)
+    private var ambientBands = AmbientMusicBandAnalyzer(format.sampleRate, pcmChannels)
     @Volatile private var ambientRendererToken = 0L
     private var writtenFramesThisWindow = 0L
     private var writeErrorsThisWindow = 0
@@ -2157,7 +2042,6 @@ private class AudioRenderer(
     private var headAtPlaybackStart = 0
     private var droppedAtLastTrim = 0
     private var discardedAtLastTrim = 0
-    private var trimMeasuredReportCount = 0
     private var clockTrim: MediaClockTrim? = null
     /** Called when this call's track is routed to the earpiece; the sink moves the call to the loudspeaker. */
     @Volatile var onRoutedToEarpiece: (() -> Unit)? = null
@@ -2172,12 +2056,6 @@ private class AudioRenderer(
     /** Set once, when [trackStall] asks for a new track; writes stop until the worker has built it. */
     @Volatile private var rebuildPending = false
     private var awaitingRebuiltTrack = false
-    /**
-     * Music only; see [MediaFocusRestart]. It exists before the track, so a gain between "Audio: starting" and the
-     * track is kept. The channel is the one createTrack() maps: both depend only on what this renderer was built with.
-     */
-    private val focusRestart =
-        if (!speakerphoneCall && mappedSelection().channel == AudioChannel.MEDIA) MediaFocusRestart() else null
     /** Reads Android's music volume for the report; a property like [callBufferMillis]. */
     var readMusicVolume: () -> MusicVolume? = { null }
     private var musicVolume: MusicVolume? = null
@@ -2278,17 +2156,19 @@ private class AudioRenderer(
                 AudioCodecKind.AAC_LC -> configureCodec(MediaFormat.MIMETYPE_AUDIO_AAC)
                 AudioCodecKind.OPUS -> configureOpus()
                 AudioCodecKind.LPCM -> decoderImplementation = "pcm"
+                AudioCodecKind.EAC3, AudioCodecKind.EAC3_JOC -> {
+                    configureCodec(checkNotNull(format.codec.dolbyMime))
+                    check(codec != null) { "Unable to start Dolby decoder" }
+                }
             }
             if (format.codec != AudioCodecKind.LPCM && codec == null && softwareOpus == null) {
                 report("Audio: unavailable audioType=${format.audioType} codec=${format.codec} reason=no_decoder")
                 return
             }
-            createTrack()
-            if (track?.state != AudioTrack.STATE_INITIALIZED) return
-            diagnosticStage = "focus"
-            requestAudioFocus()
-            // Read before playback: these are binder calls, and nothing can run dry yet.
-            if (trackStall != null) musicVolume = runCatching { readMusicVolume() }.getOrNull()
+            if (!format.codec.isDolby && !preparePcmTrack()) {
+                check(format.spatialChannelMask == null) { "Unable to open APAC PCM output" }
+                return
+            }
             while (running) {
                 // Report Settings changes from this worker, never from the UI thread, also between prompts.
                 applyNavigationAttenuation()
@@ -2300,7 +2180,6 @@ private class AudioRenderer(
                 diagnosticStage = "decoder-output"
                 codec?.let(::drainCodec)
                 recoverStalledTrack()
-                restartRefusedStart()
                 reportMediaStart()
                 diagnosticStage = "buffer-maintenance"
                 maintainPlaybackBuffer()
@@ -2317,6 +2196,7 @@ private class AudioRenderer(
             if (running) {
                 Log.e(TAG, "audio renderer worker failed", error)
                 reportFailure(error)
+                if (format.codec.isDolby || format.spatialChannelMask != null) onDolbyOutputFailure()
             }
         } catch (error: LinkageError) {
             // Record an unsupported platform API without changing the existing crash semantics.
@@ -2365,10 +2245,12 @@ private class AudioRenderer(
             if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
                 setInteger(MediaFormat.KEY_IS_ADTS, 1)
                 setByteBuffer("csd-0", ByteBuffer.wrap(aacAudioSpecificConfig()))
-            } else {
+            } else if (mime == MediaFormat.MIMETYPE_AUDIO_OPUS) {
                 setByteBuffer("csd-0", ByteBuffer.wrap(opusHead()))
                 setByteBuffer("csd-1", ByteBuffer.wrap(opusCodecDelay()))
                 setByteBuffer("csd-2", ByteBuffer.wrap(opusSeekPreRoll()))
+            } else {
+                setInteger(MediaFormat.KEY_PCM_ENCODING, AndroidAudioFormat.ENCODING_PCM_16BIT)
             }
         }
         if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
@@ -2416,11 +2298,200 @@ private class AudioRenderer(
         }
     }
 
+    private fun prepareTrack(): Boolean {
+        createTrack()
+        if (track?.state != AudioTrack.STATE_INITIALIZED) return false
+        diagnosticStage = "focus"
+        requestAudioFocus()
+        if (trackStall != null) musicVolume = runCatching { readMusicVolume() }.getOrNull()
+        return true
+    }
+
+    private fun preparePcmTrack(): Boolean {
+        if (format.spatialChannelMask == null) return prepareTrack()
+        val reason = try {
+            if (prepareTrack()) return true
+            val t = track
+            if (t == null) "minBuffer_or_null_track" else "state=${t.state}"
+        } catch (error: RuntimeException) {
+            reportFailure(error)
+            "${error.javaClass.simpleName}:${error.message ?: ""}".take(80)
+        }
+        if (!running) return false
+        abandonAudioFocus()
+        runCatching { track?.release() }
+        track = null
+        enableApacStereoFold(reason)
+        return prepareTrack()
+    }
+
+    private fun enableApacStereoFold(reason: String = "unspecified") {
+        val spatialMask = checkNotNull(format.spatialChannelMask)
+        apacStereoFold = ApacStereoFold(spatialMask)
+        pcmChannels = 2
+        bufferProgress = AudioBufferProgress(frameBytes)
+        if (ambientMedia) {
+            ambientBass = AmbientMusicBassAnalyzer(format.sampleRate, pcmChannels)
+            ambientBands = AmbientMusicBandAnalyzer(format.sampleRate, pcmChannels)
+        }
+        val foldLine = "APAC: ${format.channels}-channel output rejected; folding to stereo"
+        val detailLine = "APAC: fold detail mask=0x${spatialMask.toString(16)} reason=$reason"
+        Log.w(TAG, "$foldLine ($detailLine)")
+        runCatching {
+            report(foldLine)
+            report(detailLine)
+        }
+    }
+
+    private fun prepareDolbyTrack(decoded: MediaFormat) {
+        val channels = decoded.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        val channelMask = when (channels) {
+            2 -> AndroidAudioFormat.CHANNEL_OUT_STEREO
+            6 -> AndroidAudioFormat.CHANNEL_OUT_5POINT1
+            8 -> AndroidAudioFormat.CHANNEL_OUT_7POINT1_SURROUND
+            else -> error("Unsupported Dolby PCM channel count: $channels")
+        }
+        val reportedMask = decoded.intOrNull(MediaFormat.KEY_CHANNEL_MASK)
+        check(reportedMask == channelMask || reportedMask == null || reportedMask == 0) {
+            "Unsupported Dolby PCM channel layout: $reportedMask ($channels channels)"
+        }
+        check(decoded.getInteger(MediaFormat.KEY_SAMPLE_RATE) == format.sampleRate &&
+            (decoded.intOrNull(MediaFormat.KEY_PCM_ENCODING) ?: AndroidAudioFormat.ENCODING_PCM_16BIT) ==
+            AndroidAudioFormat.ENCODING_PCM_16BIT) { "Unsupported Dolby PCM rate or encoding" }
+        if (dolbyPcmMask != null) {
+            check(dolbyPcmMask == channelMask) { "Dolby PCM layout changed within a stream" }
+            return
+        }
+        dolbyPcmMask = channelMask
+        if (pcmChannels != channels && ambientMedia) {
+            ambientBass = AmbientMusicBassAnalyzer(format.sampleRate, channels)
+            ambientBands = AmbientMusicBandAnalyzer(format.sampleRate, channels)
+        }
+        pcmChannels = channels
+        bufferProgress = AudioBufferProgress(frameBytes)
+        check(prepareTrack()) { "Unable to open Dolby PCM output" }
+        report("Dolby: decoder PCM output channels=$channels mask=$channelMask")
+    }
+
     private fun createTrack() {
         diagnosticStage = "track-buffer-size"
         val encoding = AndroidAudioFormat.ENCODING_PCM_16BIT
-        val channelMask = if (format.channels >= 2) AndroidAudioFormat.CHANNEL_OUT_STEREO
+        val selection = mappedSelection()
+        mappedChannel = selection.channel
+        val baseChannelMask = format.spatialChannelMask?.takeIf { apacStereoFold == null }
+            ?: dolbyPcmMask ?: if (pcmChannels >= 2) AndroidAudioFormat.CHANNEL_OUT_STEREO
         else AndroidAudioFormat.CHANNEL_OUT_MONO
+        val streamOverride = channelOverride(selection.channel)
+        actualLegacyStreamType = streamOverride.takeIf { it != 0 }
+        var attributes = audioAttributesFor(selection, streamOverride)
+        trackAttributes = attributes
+
+        val canUpmix = selection.channel == AudioChannel.MEDIA &&
+            streamChannel() == AudioChannel.MEDIA &&
+            format.spatialChannelMask == null &&
+            dolbyPcmMask == null &&
+            !format.codec.isDolby &&
+            format.channels >= 2 &&
+            pcmChannels == 2 &&
+            !upmixFallbackToStereo
+        val desiredUpmixMode = when {
+            !canUpmix -> SurroundUpmixer.Mode.OFF
+            upmixer != null -> activeUpmixMode
+            else -> SurroundUpmixer.defaultMode
+        }
+
+        if (desiredUpmixMode != SurroundUpmixer.Mode.OFF) {
+            val upmixMask = if (desiredUpmixMode == SurroundUpmixer.Mode.SURROUND_7_1) {
+                AndroidAudioFormat.CHANNEL_OUT_7POINT1_SURROUND
+            } else {
+                AndroidAudioFormat.CHANNEL_OUT_5POINT1
+            }
+            val upmixMinBuffer = AudioTrack.getMinBufferSize(format.sampleRate, upmixMask, encoding)
+            if (upmixMinBuffer > 0) {
+                val stereoMinBuffer = AudioTrack.getMinBufferSize(
+                    format.sampleRate, AndroidAudioFormat.CHANNEL_OUT_STEREO, encoding)
+                val basePlan = MediaAudioBuffer.plan(
+                    streamChannel() == AudioChannel.MEDIA,
+                    format.sampleRate, pcmChannels,
+                    if (stereoMinBuffer > 0) stereoMinBuffer else upmixMinBuffer,
+                    mediaBufferMillis, callBufferMillis,
+                )
+                val scale = desiredUpmixMode.channels / pcmChannels
+                val upmixPlan = MediaAudioBuffer.Plan(
+                    trackBufferBytes = maxOf(basePlan.trackBufferBytes * scale, upmixMinBuffer * 2),
+                    startBytes = maxOf(basePlan.startBytes * scale, upmixMinBuffer),
+                )
+                var candidate: AudioTrack? = null
+                var candidateRouteLabel = "usage"
+                var candidateAttributes = attributes
+                val builtUpmix = try {
+                    diagnosticStage = "track-build"
+                    val builtTrack = if (streamOverride == 0) {
+                        candidateAttributes = audioAttributesFor(selection)
+                        candidateRouteLabel = "usage"
+                        AudioTrack.Builder()
+                            .setAudioAttributes(candidateAttributes)
+                            .setAudioFormat(pcmFormat(encoding, upmixMask))
+                            .setTransferMode(AudioTrack.MODE_STREAM)
+                            .setBufferSizeInBytes(upmixPlan.trackBufferBytes)
+                            .build()
+                    } else {
+                        val streamType = streamOverride
+                        candidateRouteLabel = "streamType=$streamType"
+                        LegacyAudioFallback.build(
+                            createLegacy = {
+                                AudioTrack(streamType, format.sampleRate, upmixMask, encoding,
+                                    upmixPlan.trackBufferBytes, AudioTrack.MODE_STREAM)
+                            },
+                            isInitialized = { it.state == AudioTrack.STATE_INITIALIZED },
+                            release = { it.release() },
+                            createFallback = {
+                                diagnosticStage = "track-fallback-build"
+                                candidateRouteLabel = "streamType=$streamType(fallback=usage)"
+                                actualLegacyStreamType = null
+                                candidateAttributes = audioAttributesFor(selection)
+                                AudioTrack.Builder()
+                                    .setAudioAttributes(candidateAttributes)
+                                    .setAudioFormat(pcmFormat(encoding, upmixMask))
+                                    .setTransferMode(AudioTrack.MODE_STREAM)
+                                    .setBufferSizeInBytes(upmixPlan.trackBufferBytes)
+                                    .build()
+                            },
+                        )
+                    }
+                    candidate = builtTrack
+                    builtTrack.takeIf { it.state == AudioTrack.STATE_INITIALIZED }
+                } catch (error: RuntimeException) {
+                    Log.w(TAG, "surround upmix ${desiredUpmixMode.name} AudioTrack failed; falling back to stereo", error)
+                    runCatching { report("Audio: surround upmix ${desiredUpmixMode.name} failed (${error.javaClass.simpleName}); falling back to stereo") }
+                    null
+                }
+                if (builtUpmix != null) {
+                    activeUpmixMode = desiredUpmixMode
+                    upmixer = (upmixer?.takeIf { it.mode == desiredUpmixMode } ?: SurroundUpmixer(
+                        sampleRate = format.sampleRate,
+                        enabled = true,
+                        mode = desiredUpmixMode,
+                    )).apply { reset() }
+                    bufferProgress = AudioBufferProgress(outputFrameBytes)
+                    bytesPerSecond = format.sampleRate * outputFrameBytes
+                    track = builtUpmix
+                    finishTrackSetup(builtUpmix, candidateAttributes, selection, streamOverride, candidateRouteLabel, upmixPlan)
+                    return
+                }
+                runCatching { candidate?.release() }
+            }
+            // Fall back cleanly to stereo for the lifetime of this sink renderer.
+            upmixFallbackToStereo = true
+            activeUpmixMode = SurroundUpmixer.Mode.OFF
+            upmixer = null
+            actualLegacyStreamType = streamOverride.takeIf { it != 0 }
+            bufferProgress = AudioBufferProgress(frameBytes)
+            Log.w(TAG, "surround upmix ${desiredUpmixMode.name} rejected; falling back to stereo")
+            runCatching { report("Audio: surround upmix ${desiredUpmixMode.name} rejected; falling back to stereo") }
+        }
+
+        val channelMask = baseChannelMask
         val minBuffer = AudioTrack.getMinBufferSize(format.sampleRate, channelMask, encoding)
         if (minBuffer <= 0) {
             Log.e(TAG, "AudioTrack buffer size unavailable rate=${format.sampleRate} channels=${format.channels}")
@@ -2429,14 +2500,8 @@ private class AudioRenderer(
                 "channels=${format.channels} minBufferResult=$minBuffer") }
             return
         }
-        val selection = mappedSelection()
-        mappedChannel = selection.channel
-        val streamOverride = channelOverride(selection.channel)
-        actualLegacyStreamType = streamOverride.takeIf { it != 0 }
-        var attributes = audioAttributesFor(selection, streamOverride)
-        trackAttributes = attributes
         val plan = MediaAudioBuffer.plan(streamChannel() == AudioChannel.MEDIA,
-            format.sampleRate, format.channels, minBuffer, mediaBufferMillis, callBufferMillis)
+            format.sampleRate, pcmChannels, minBuffer, mediaBufferMillis, callBufferMillis)
         bytesPerSecond = format.sampleRate * frameBytes
         val built: AudioTrack
         var routeLabel: String
@@ -2480,6 +2545,17 @@ private class AudioRenderer(
             report("Audio: unavailable audioType=${format.audioType} codec=${format.codec} reason=track_uninitialized")
             return
         }
+        finishTrackSetup(built, attributes, selection, streamOverride, routeLabel, plan)
+    }
+
+    private fun finishTrackSetup(
+        built: AudioTrack,
+        attributes: AudioAttributes,
+        selection: AudioChannelSelection,
+        streamOverride: Int,
+        routeLabel: String,
+        plan: MediaAudioBuffer.Plan,
+    ) {
         if (mappedChannel == AudioChannel.PHONE) {
             val listener = AudioRouting.OnRoutingChangedListener { routing -> checkCallRoute(routing.routedDevice) }
             if (runCatching { built.addOnRoutingChangedListener(listener, Handler(Looper.getMainLooper())) }.isSuccess) {
@@ -2494,19 +2570,35 @@ private class AudioRenderer(
         diagnosticStage = "track-attributes"
         trackAttributes = audioTrackAttributesForFocus(built, attributes)
         diagnosticStage = "track-capacity"
-        val capacityBytes = built.bufferSizeInFrames * frameBytes
-        startThresholdBytes = MediaAudioBuffer.startBytesFor(plan.startBytes, capacityBytes, PREBUFFER_WRITE_CHUNK_BYTES)
+        val capacityBytes = built.bufferSizeInFrames * outputFrameBytes
+        startThresholdBytes = MediaAudioBuffer.startBytesFor(plan.startBytes, capacityBytes, prebufferWriteChunkBytes)
         if (streamChannel() == AudioChannel.MEDIA && trackStall == null) trackStall = MediaTrackStall()
         // Only music plays long enough for the clocks to drift apart; calls keep their echo reference exact.
-        clockTrim = if (streamChannel() == AudioChannel.MEDIA) MediaClockTrim(format.sampleRate, (startThresholdBytes / frameBytes).toLong(),
+        clockTrim = if (streamChannel() == AudioChannel.MEDIA) MediaClockTrim(format.sampleRate, (startThresholdBytes / outputFrameBytes).toLong(),
             measuresTarget = true) else null
         val trackMetadata = runCatching {
             "api=${Build.VERSION.SDK_INT} trackState=${built.state} trackRate=${built.sampleRate} " +
                 "usage=${trackAttributes?.usage} contentType=${trackAttributes?.contentType} " +
                 "attributesSource=${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "track" else "configured"}"
         }.getOrDefault("api=${Build.VERSION.SDK_INT} trackMetadata=unavailable")
+        val upmixInfo = if (activeUpmixMode != SurroundUpmixer.Mode.OFF) {
+            " surroundUpmix=${activeUpmixMode.name} outChannels=$outputChannels"
+        } else ""
+        if (format.spatialChannelMask != null || dolbyPcmMask != null || format.codec.isDolby) {
+            val activeMask = format.spatialChannelMask?.takeIf { apacStereoFold == null }
+                ?: dolbyPcmMask
+                ?: if (pcmChannels >= 2) AndroidAudioFormat.CHANNEL_OUT_STEREO else AndroidAudioFormat.CHANNEL_OUT_MONO
+            val routed = runCatching { built.routedDevice?.let { "type=${it.type},id=${it.id}" } ?: "none" }
+                .getOrDefault("unavailable")
+            val spatialLine = "Audio: spatial track opened audioType=${format.audioType} codec=${format.codec} " +
+                "channels=$outputChannels channelMask=0x${activeMask.toString(16)} " +
+                "sampleRate=${built.sampleRate} encoding=${AndroidAudioFormat.ENCODING_PCM_16BIT} " +
+                "routedDevice=$routed state=${built.state} stereoFold=${apacStereoFold != null}"
+            Log.i(TAG, spatialLine)
+            runCatching { report(spatialLine) }
+        }
         report("Audio: ready audioType=${format.audioType} codec=${format.codec} " +
-            "rate=${format.sampleRate} channels=${format.channels} " +
+            "rate=${format.sampleRate} channels=${format.channels}$upmixInfo " +
             "route=$routeLabel " +
             "bufferMs=${capacityBytes * 1000L / bytesPerSecond} startMs=${startThresholdBytes * 1000L / bytesPerSecond} " +
             trackMetadata)
@@ -2514,7 +2606,7 @@ private class AudioRenderer(
             TAG,
             "audio track prepared type=${format.payloadType} audioType=${format.audioType} " +
                 "codec=${format.codec} " +
-                "rate=${format.sampleRate} channels=${format.channels} " +
+                "rate=${format.sampleRate} channels=${format.channels}$upmixInfo " +
                 "route=$routeLabel " +
                 "buffer=${capacityBytes * 1000L / bytesPerSecond}ms start=${startThresholdBytes * 1000L / bytesPerSecond}",
         )
@@ -2577,7 +2669,7 @@ private class AudioRenderer(
         if (requestedDb == 0 && appliedCallAttenuationDb == null) return
         if (appliedCallAttenuationDb == requestedDb) return
         appliedCallAttenuationDb = requestedDb
-        runCatching { report("Audio: call attenuation=" + requestedDb + "dB channel=" + mappedChannel.reportName() + " applied=true") }
+        runCatching { report("Audio: call attenuation=" + requestedDb + "dB channel=" + mappedChannel + " applied=true") }
     }
 
     /** Lowers a call in the PCM itself, whichever output it plays on; other streams and 0 dB pass through untouched. */
@@ -2717,7 +2809,8 @@ private class AudioRenderer(
         val timestampUs = sampleTimestampUs(packet.sample)
         if (packet.lostBefore > 0 && format.codec != AudioCodecKind.LPCM) lostMusicFill?.lossBefore(timestampUs, packet.lostBefore)
         when (format.codec) {
-            AudioCodecKind.LPCM -> writePcm(byteSwapS16(rtp.copyOfRange(12, rtp.size)))
+            AudioCodecKind.LPCM -> writeLpcm(rtp)
+            AudioCodecKind.EAC3, AudioCodecKind.EAC3_JOC -> feedCodec(rtp.copyOfRange(12, rtp.size), timestampUs)
             AudioCodecKind.AAC_LC -> {
                 val accessUnit = rtp.copyOfRange(12, rtp.size)
                 if (accessUnit.isNotEmpty()) {
@@ -2772,6 +2865,17 @@ private class AudioRenderer(
                     feedCodec(accessUnit, timestampUs)
                 }
             }
+        }
+    }
+
+    private fun writeLpcm(rtp: ByteArray) {
+        try {
+            writePcm(apacStereoFold?.pcm(rtp) ?: byteSwapS16(rtp.copyOfRange(12, rtp.size)))
+        } catch (rejected: SpatialWriteRejected) {
+            if (!running) return
+            enableApacStereoFold("write_rejected:${rejected.message}")
+            rebuildTrack(requireReplacement = true)
+            writePcm(checkNotNull(apacStereoFold).pcm(rtp, rejected.writtenFrames))
         }
     }
 
@@ -2833,6 +2937,7 @@ private class AudioRenderer(
             when {
                 index == MediaCodec.INFO_TRY_AGAIN_LATER -> return
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    if (format.codec.isDolby) prepareDolbyTrack(codec.outputFormat)
                     // Vendor metadata inspection must not interrupt otherwise working playback.
                     if (decoderOutputReports < 4) runCatching {
                         val outputFormat = codec.outputFormat
@@ -2875,6 +2980,7 @@ private class AudioRenderer(
                         codec.releaseOutputBuffer(index, false)
                     }
                     if (copied) {
+                        if (format.codec.isDolby && track == null) prepareDolbyTrack(codec.outputFormat)
                         val fill = lostMusicFill?.silenceBefore(info.presentationTimeUs, size / frameBytes, fillLimitFrames()) ?: 0
                         if (fill > 0) writeSilence(fill)
                         writePcm(pcm, 0, size)
@@ -2891,7 +2997,7 @@ private class AudioRenderer(
     private fun fillLimitFrames(): Int {
         val track = track ?: return 0
         if (!playbackStarted || track.underrunCount != underrunsAfterLastWrite) return 0
-        return startThresholdBytes / frameBytes
+        return startThresholdBytes / outputFrameBytes
     }
 
     private fun writeSilence(frames: Int) {
@@ -2917,6 +3023,15 @@ private class AudioRenderer(
             )
         }
         voiceFilter?.process(data, offset, length)
+        if (zeekrEq != null && mappedChannel == AudioChannel.MEDIA && !voice) {
+            val eqOn = ZeekrEqProcessor.defaultEnabled
+            val svcOn = ZeekrEqProcessor.svcEnabled
+            val targetPreset = ZeekrEqProcessor.defaultPreset
+            if (zeekrEq.preset != targetPreset) zeekrEq.applyPreset(targetPreset)
+            zeekrEq.eqBandsEnabled = eqOn
+            zeekrEq.enabled = eqOn || svcOn
+            zeekrEq.processPcm16Le(data, offset, length, pcmChannels)
+        }
         applyNavigationAttenuation()
         attenuateNavigation(data, offset, length)
         applyCallAttenuation()
@@ -2926,12 +3041,37 @@ private class AudioRenderer(
             fadeApplied = true
         }
         if (voice) voicePcmSubmitted.observe(data, offset, length)
+        val activeUpmixer = upmixer?.takeIf {
+            activeUpmixMode != SurroundUpmixer.Mode.OFF &&
+                mappedChannel == AudioChannel.MEDIA &&
+                !voice &&
+                pcmChannels == SurroundUpmixer.STEREO_CHANNELS
+        }
+        val writeData: ByteArray
+        val writeOffset: Int
+        val writeTotalLength: Int
+        val outFrameBytes: Int
+        if (activeUpmixer != null) {
+            val inputFrames = length / frameBytes
+            if (inputFrames <= 0) return
+            val upmixedBytes = upmixStereoPcm16Le(activeUpmixer, data, offset, inputFrames)
+            writeData = upmixBytesScratch
+            writeOffset = 0
+            writeTotalLength = upmixedBytes
+            outFrameBytes = activeUpmixer.outputChannels * 2
+        } else {
+            writeData = data
+            writeOffset = offset
+            writeTotalLength = length
+            outFrameBytes = frameBytes
+        }
+        val chunkBytes = if (activeUpmixer != null) prebufferWriteChunkBytes else PREBUFFER_WRITE_CHUNK_BYTES
         var written = 0
-        while (written < length && running && !rebuildPending) {
+        while (written < writeTotalLength && running && !rebuildPending) {
             val writeLength = if (playbackStarted) {
-                length - written
+                writeTotalLength - written
             } else {
-                minOf(length - written, PREBUFFER_WRITE_CHUNK_BYTES)
+                minOf(writeTotalLength - written, chunkBytes)
             }
             val writeStarted = System.nanoTime()
             val stallWatch = trackStall?.takeIf { playbackStarted }
@@ -2939,7 +3079,12 @@ private class AudioRenderer(
             stallWatch?.writeStarted()
             diagnosticStage = "track-write"
             val count = try {
-                track.write(data, offset + written, writeLength, AudioTrack.WRITE_BLOCKING)
+                track.write(writeData, writeOffset + written, writeLength, AudioTrack.WRITE_BLOCKING)
+            } catch (error: RuntimeException) {
+                if (format.spatialChannelMask != null && apacStereoFold == null && running) {
+                    throw SpatialWriteRejected(written / outFrameBytes, "APAC multichannel PCM write failed", error)
+                }
+                throw error
             } finally {
                 stallWatch?.writeEnded()
             }
@@ -2947,22 +3092,31 @@ private class AudioRenderer(
             if (count < 0) {
                 writeErrorsThisWindow++
                 lastWriteErrorCode = count
+                if (format.spatialChannelMask != null && running) {
+                    if (apacStereoFold == null) throw SpatialWriteRejected(written / outFrameBytes, "APAC PCM write failed: $count")
+                    error("APAC stereo PCM write failed: $count")
+                }
                 break
             }
             if (count == 0) {
                 zeroWritesThisWindow++
-                if (playbackStarted) focusRestart?.refused()
                 stallWatch?.let { noteRefusedWrite(it, track, stallStartNs) }
                 break
             }
             trackStall?.clear()
             if (count < writeLength) partialWritesThisWindow++
-            val framesWritten = count / frameBytes
+            val framesWritten = count / outFrameBytes
             if (ambientMedia && AmbientMusicController.wantsPcm(ambientRendererToken)) {
+                val ambientOffset = if (activeUpmixer != null) {
+                    offset + (written / outFrameBytes) * frameBytes
+                } else {
+                    offset + written
+                }
+                val ambientCount = if (activeUpmixer != null) framesWritten * frameBytes else count
                 ambientEnvelope.append(totalWrittenFrames, framesWritten.toLong(),
-                    AmbientMusicEnvelope.pcmRms(data, offset + written, count),
-                    ambientBass.rms(data, offset + written, count),
-                    if (AmbientMusicController.wantsBands(ambientRendererToken)) ambientBands.analyze(data, offset + written, count) else null)
+                    AmbientMusicEnvelope.pcmRms(data, ambientOffset, ambientCount),
+                    ambientBass.rms(data, ambientOffset, ambientCount),
+                    if (AmbientMusicController.wantsBands(ambientRendererToken)) ambientBands.analyze(data, ambientOffset, ambientCount) else null)
             }
             written += count
             totalWrittenFrames += framesWritten
@@ -2985,9 +3139,35 @@ private class AudioRenderer(
                 } else {
                     null
                 }
-                reference.append(data, offset + written - count, count, pcmChannels, pending, System.nanoTime())
+                reference.append(writeData, writeOffset + written - count, count, pcmChannels, pending, System.nanoTime())
             }
         }
+    }
+
+    /** Upmixes stereo PCM16 LE from [data] into reusable scratch buffers with zero steady-state allocations. */
+    private fun upmixStereoPcm16Le(upmixer: SurroundUpmixer, data: ByteArray, offset: Int, inputFrames: Int): Int {
+        val inSamples = inputFrames * SurroundUpmixer.STEREO_CHANNELS
+        if (upmixInScratch.size < inSamples) upmixInScratch = ShortArray(inSamples)
+        var byteIdx = offset
+        for (i in 0 until inSamples) {
+            val lo = data[byteIdx].toInt() and 0xff
+            val hi = data[byteIdx + 1].toInt()
+            upmixInScratch[i] = ((hi shl 8) or lo).toShort()
+            byteIdx += 2
+        }
+        val outSamples = upmixer.outputSamplesFor(inputFrames)
+        if (upmixOutScratch.size < outSamples) upmixOutScratch = ShortArray(outSamples)
+        val writtenSamples = upmixer.process(upmixInScratch, upmixOutScratch, inputFrames)
+        val outBytes = writtenSamples * 2
+        if (upmixBytesScratch.size < outBytes) upmixBytesScratch = ByteArray(outBytes)
+        var outByteIdx = 0
+        for (i in 0 until writtenSamples) {
+            val s = upmixOutScratch[i].toInt()
+            upmixBytesScratch[outByteIdx] = (s and 0xff).toByte()
+            upmixBytesScratch[outByteIdx + 1] = ((s ushr 8) and 0xff).toByte()
+            outByteIdx += 2
+        }
+        return outBytes
     }
 
     private fun startPlayback(track: AudioTrack) {
@@ -2996,7 +3176,6 @@ private class AudioRenderer(
         headAtPlaybackStart = track.playbackHeadPosition
         clockTrim?.measureAgain()
         track.play()
-        focusRestart?.played()
         playbackStarted = true
         trackStall?.clear()
         if (playbackStartedNs == 0L) playbackStartedNs = nanoTime()
@@ -3005,12 +3184,6 @@ private class AudioRenderer(
             rebufferRecoverReportCount++
             report("Audio: rebuffer recovered audioType=${format.audioType} rebufferCount=$rebufferCount")
         }
-    }
-
-    fun isPriorityVoiceStream(): Boolean {
-        if (!running) return false
-        val channel = mappedSelection().channel
-        return format.audioType == "telephony" || channel == AudioChannel.PHONE || channel == AudioChannel.ASSISTANT
     }
 
     /** Worker: the playing track took nothing. Says so once the car has taken nothing for long enough. */
@@ -3051,35 +3224,7 @@ private class AudioRenderer(
         }
     }
 
-    /** Any thread: DiPlay's music focus changed. */
-    fun onMediaFocusChanged(change: Int) {
-        focusRestart?.focusChanged(change)
-    }
-
-    /**
-     * Worker: once DiPlay has music focus back, starts a track again whose start the car refused, and again a little
-     * later while the car still refuses it. Only play() again: the track keeps what it holds, and [trackStall] keeps
-     * its evidence and rebuild.
-     */
-    private fun restartRefusedStart() {
-        val restart = focusRestart ?: return
-        val track = track ?: return
-        if (!running || rebuildPending) return
-        val due = restart.due(nanoTime()) {
-            (playbackStarted && track.playState == AudioTrack.PLAYSTATE_PLAYING) to track.playbackHeadPosition
-        } ?: return
-        diagnosticStage = "track-restart"
-        underrunsAtPlaybackStart = track.underrunCount
-        clockTrim?.measureAgain()
-        // A track that cannot be told to play was not started again, so the report does not say it was.
-        if (runCatching { track.play() }.isFailure) return
-        restart.played()
-        val line = MediaAudioLines.startNotAccepted(due.zeroWrites, due.number)
-        Log.w(TAG, line)
-        runCatching { report(line) }
-    }
-
-    private fun rebuildTrack() {
+    private fun rebuildTrack(requireReplacement: Boolean = false) {
         val old = track ?: return
         diagnosticStage = "track-rebuild"
         runCatching { old.pause() }
@@ -3088,7 +3233,8 @@ private class AudioRenderer(
         playbackStarted = false
         prebufferBytes = 0
         totalWrittenFrames = 0L
-        bufferProgress = AudioBufferProgress(frameBytes)
+        bufferProgress = AudioBufferProgress(outputFrameBytes)
+        upmixer?.reset()
         lastPlaybackHeadFrames = null
         statsLastUnderruns = 0
         underrunsAfterLastWrite = 0
@@ -3101,8 +3247,13 @@ private class AudioRenderer(
             reportFailure(error)
         }
         val rebuilt = track
-        val recreated = rebuilt != null && rebuilt !== old
-        reopenAmbient(rebuilt ?: old)
+        val recreated = rebuilt != null && rebuilt !== old && rebuilt.state == AudioTrack.STATE_INITIALIZED
+        if (!recreated && rebuilt !== old) {
+            runCatching { rebuilt?.release() }
+            track = old
+        }
+        check(!requireReplacement || recreated) { "Unable to open APAC stereo PCM output" }
+        reopenAmbient(track ?: old)
         if (recreated) {
             audioFocusCoordinator.replace(old, rebuilt!!)
             runCatching { old.release() }
@@ -3143,7 +3294,7 @@ private class AudioRenderer(
         if (mappedChannel != AudioChannel.NAVIGATION && !priorityVoice) return
         // The optional key-routing hint must never interrupt audio on unusual vendor ROMs.
         runCatching {
-            val pendingFrames = bufferProgress.queuedBytes(track.playbackHeadPosition) / frameBytes
+            val pendingFrames = bufferProgress.queuedBytes(track.playbackHeadPosition) / outputFrameBytes
             val bufferedMillis = (pendingFrames * 1000L + format.sampleRate - 1L) / format.sampleRate
             NavigationPlayback.played(navigationPlaybackToken, actualLegacyStreamType, bufferedMillis, priorityVoice)
         }
@@ -3166,10 +3317,10 @@ private class AudioRenderer(
         val discarded = packetsDiscardedTotal.get()
         if (discarded != discardedAtLastTrim) {
             discardedAtLastTrim = discarded
-            trim.measureAgain(afterCut = true)
+            trim.measureAgain()
         }
         val head = track.playbackHeadPosition
-        val queuedFrames = bufferProgress.queuedBytes(head) / frameBytes
+        val queuedFrames = bufferProgress.queuedBytes(head) / outputFrameBytes
         val dropped = packetsDroppedTotal.get()
         if (dropped != droppedAtLastTrim) {
             droppedAtLastTrim = dropped
@@ -3179,26 +3330,12 @@ private class AudioRenderer(
         }
         trim.sample(queuedFrames, now, compressedPcmFrames,
             headMoving = head != headAtPlaybackStart, arrivedFrameNs = queuedFrameNsSince(trim.lastSampleNs, now))
-        reportTrimMeasured(trim)
         val rate = trim.rateDue(now) ?: return
         val result = runCatching { track.setPlaybackRate(rate) }.getOrDefault(AudioTrack.ERROR)
         if (result != AudioTrack.SUCCESS) {
             // The track keeps its rate; music then plays as it did before the trim.
             clockTrim = null
             report("Audio: clock trim off audioType=${format.audioType} rate=$rate result=$result")
-        }
-    }
-
-    /**
-     * Once per measurement that ended: the level the trim steers to and whether late music at the start raised it,
-     * which the stats line cannot show (#1177). Its own line: the stats line is near the report's 700 characters.
-     */
-    private fun reportTrimMeasured(trim: MediaClockTrim) {
-        val measured = trim.takeMeasured() ?: return
-        if (trimMeasuredReportCount >= MAX_TRIM_MEASURED_REPORTS) return
-        trimMeasuredReportCount++
-        runCatching {
-            report(MediaClockTrimLines.measured(measured.targetFrames, measured.startFrames, measured.shortfallFrames))
         }
     }
 
@@ -3423,7 +3560,5 @@ private class AudioRenderer(
         const val DECODED_BUFFER_LOG_INTERVAL = 50
         const val MAX_REBUFFER_REPORTS = 5
         const val MAX_QUEUE_FULL_REPORTS = 5
-        /** A measurement follows each play() and each lag-guard cut; a stream that keeps rebuffering stops adding lines. */
-        const val MAX_TRIM_MEASURED_REPORTS = 10
     }
 }

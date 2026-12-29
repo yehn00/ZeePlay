@@ -122,12 +122,7 @@ class GeelyClusterDisplayTest {
             assertEquals(id, ClusterMapPresentation.findDisplay(app)?.displayId)
 
             offTheMeasuredHeadUnit()
-            if (com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR) {
-                // In the Zeekr edition a 1920 x 720 presentation panel is the Zeekr EF cluster (ZeekrClusterPreset).
-                assertEquals(id, ClusterMapPresentation.findDisplay(app)?.displayId)
-            } else {
-                assertNull(ClusterMapPresentation.findDisplay(app))
-            }
+            assertNull(ClusterMapPresentation.findDisplay(app))
         } finally {
             offTheMeasuredHeadUnit()
             ShadowDisplayManager.removeDisplay(id)

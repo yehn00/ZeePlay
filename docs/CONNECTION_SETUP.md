@@ -30,7 +30,14 @@ Connecting the CH341 bridge does not change wireless CarPlay to wired mode.
 Switching back to Local validates the identity before saving; failure keeps
 the menu open and preserves the previously saved authentication choice.
 
-BUILT-IN HOTSPOT SETUP — BOTH APPS
+ZEEPLAY ON ZEEKR 8295
+Open the car’s built-in screen mirroring app and start its hotspot. In ZeePlay,
+choose Screen mirroring hotspot and save the name and password shown in that
+app. Leave the hotspot running and connect your iPhone from ZeePlay. On the
+tested 8295 setup, the regular hotspot in system settings could not complete
+the CarPlay connection.
+
+BUILT-IN HOTSPOT SETUP — DIAUTO AND DIPLAY
 1. In the car's settings, turn on its built-in Wi-Fi hotspot. Select 5 GHz
    if available. Note the hotspot name and password exactly.
 2. Open DiAuto or DiPlay on the car. Go to Settings → Connection setup
@@ -116,18 +123,6 @@ to change it. USB, Wi-Fi Direct,
 disconnecting, exiting, and turning this option off do not stop the hotspot.
 Unsupported firmware, missing permission, and startup failures are reported;
 the car's own hotspot settings remain available for manual setup.
-
-On head units that are not BYD the switch is in Settings → Connection too.
-Android 8.0 to 10 show it in the Car hotspot card: it needs Android's "Modify
-system settings" access and no ADB. Android 11 and later let no app start
-tethering, so the switch is in the Car hotspot over ADB card, which shows only
-while traditional network ADB (127.0.0.1:5555) answers. Opening the page never
-raises the ADB approval prompt; turning the switch on does. DiPlay then starts
-the car's saved hotspot through the ADB shell at each launch and connection: with
-a start command that the firmware advertises, or else with Android's own
-tethering request. Many head units lose network ADB at a restart: the hotspot
-then has to be turned on by hand, and a switch that is still on stays visible so
-that it can be turned off. Android 7.x has no switch.
 
 For startup after boot, also enable Open after the car starts. When both options
 are selected, the switch being enabled also requests missing SYSTEM_ALERT_WINDOW

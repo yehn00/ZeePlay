@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.transport
 
+import android.bluetooth.BluetoothAdapter
 import com.shilapi.xcertplay.network.WirelessStartupException
 import com.shilapi.xcertplay.network.WirelessStartupFailure
 import java.io.IOException
@@ -46,4 +47,22 @@ object BluetoothRadioCheck {
     /** The words that ask the driver to act; the host screen matches on them. */
     const val RADIO_OFF_MARK = "Turn on Bluetooth"
     const val RADIO_OFF = "$RADIO_OFF_MARK in the head unit's settings, then reconnect"
+
+    /**
+     * Whether Bluetooth is on. STATE_ON counts even when isEnabled() has not flipped yet: some
+     * head units report the state first and left the app asking to turn Bluetooth on while its
+     * switch was already on.
+     */
+    fun isOn(adapterPresent: Boolean, state: Int?, enabled: Boolean): Boolean =
+        adapterPresent && (state == BluetoothAdapter.STATE_ON || enabled)
+
+    fun isOn(adapter: BluetoothAdapter?): Boolean {
+        if (adapter == null) return false
+        val state = runCatching { adapter.state }.getOrNull()
+        val enabled = runCatching { adapter.isEnabled }.getOrDefault(false)
+        return isOn(true, state, enabled)
+    }
+
+    fun isTurningOn(adapter: BluetoothAdapter?): Boolean =
+        adapter != null && runCatching { adapter.state }.getOrNull() == BluetoothAdapter.STATE_TURNING_ON
 }

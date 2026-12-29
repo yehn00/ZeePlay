@@ -9,6 +9,8 @@ connected, a head unit with `com.zeekr.coreservice.CoreService` is offered the i
 information and transport controls. A missing service or a rejected registration does not stop the
 existing Android MediaSession or CarPlay audio. This is an experimental integration pending vehicle
 acceptance, not a claim of support for every Zeekr or ECARX firmware. BYD DiLink does not use this bridge.
+The Zeekr edition does not start the legacy media-center service from its HUD backend; the
+session-owned bridge handles registration and media keys even after the CarPlay screen is hidden.
 
 ## Implemented behavior
 
@@ -33,9 +35,11 @@ acceptance, not a claim of support for every Zeekr or ECARX firmware. BYD DiLink
   position, playing/paused state, derived track identity, and optional cover URI. Vendor playback
   states are `1` playing and `0` paused, not Android's PlaybackState values.
 - Play, pause, next and previous are forwarded as explicit CarPlay HID commands. Selecting DiPlay
-  requests playback through the iPhone; the published state still comes from the iPhone.
+  requests playback through the iPhone; the published state still comes from the iPhone. Where the
+  vehicle routes steering-wheel media keys to the selected source, they use the same callbacks.
 - An explicit media-center focus switch to another package pauses iPhone music. Progress updates
-  do not reclaim the source; explicit selection or a subsequent phone playback transition can.
+  may restore an empty source when auto-selection is enabled; they do not override another selected
+  source. After an explicit focus loss, select CarPlay again to reclaim it during that session.
 - Media-center restart invalidates old clients and registers again on its readiness notification.
   CarPlay disconnect immediately disables controls, clears playback information, unregisters the
   token, removes the CoreService listener, revokes cover grants, and removes this session's files.
@@ -45,12 +49,28 @@ acceptance, not a claim of support for every Zeekr or ECARX firmware. BYD DiLink
   rewrite covers or republish track metadata. A one-second progress tick extrapolates from the
   latest phone position while playing, clamps to track duration, and stops while paused/disconnected.
   All vendor RPC and image compression run off the UI
-  and PCM threads; pending publication is coalesced to the newest snapshot.
+  and PCM threads; pending publication is coalesced to the newest snapshot. A failed metadata
+  publication gets one delayed retry against the same registration. If registration does not
+  return both the token and media Binder within five seconds, the bridge retries up to twice
+  and then tries the direct media service when available.
+- **Sync lyrics**, on by default, looks up the current CarPlay track by title and optional artist over HTTPS.
+  It uses ZCarPlay's cached LyricEngine plus ZkPlay's domestic providers: Kugou, NetEase and QQ Music,
+  then LRCLIB lookup and search with duration-aware normalized title/artist matching. There is no paid
+  endpoint by default; `custom_lyric_api` in `hud_config` is consulted only when the driver enables and
+  sets one. Results are cached under `cache/carplay-lyrics` keyed by SHA-256 of title and artist.
+  If cached text contains no valid timed lyrics, lookup continues online.
+  Parsing keeps the reference's timestamp regex, duplicate-timestamp translation handling and short-line merge. The bridge serves timed LRC
+  and the current line to compatible OEM cards. When the line changes, it republishes playback
+  details (media transaction 7), then sends the nonblank line with the session token (transaction 15).
+  It sends ordinary progress through the vendor service, matching ZCarPlay's media-center route.
+  Requests use the default network route, as in ZCarPlay, and retry transient failures
+  while the same track is current. It does not fetch lyrics for apps playing directly on the car.
+  Changing the preference takes effect on the next connection.
 - The declared service supports the SDK's `operation` / `operationData` selection Intents and
   bound extension endpoint. It handles a request and stops; the existing DiPlay session service
   continues to own the connection. A request with no connected phone returns failure.
 
-Only main-display controls are accepted. Lyrics, collection, download, loop-mode switching,
+Only main-display controls are accepted. Collection, download, loop-mode switching,
 seeking, playlists, recommendations, independent passenger/rear playback, and automatic cold
 reconnection/recovery are not advertised. No source-switcher popup is added to DiPlay. The SDK's
 legacy global broadcast/VR declaration and recovery-intent registration are not needed for the
@@ -90,6 +110,9 @@ Vehicle acceptance:
    and updates play/pause and position. Registration acceptance alone does not prove list inclusion.
 3. Test play, pause, next and previous from the system card. Switch to another source and verify
    iPhone music pauses. Switch back and verify it resumes without dropping the CarPlay connection.
+   Repeat with the physical steering-wheel buttons. With **Sync lyrics** enabled, play a track
+   with known timed lyrics, seek and pause, then switch tracks. Check that the stock card
+   advances the current line, holds it while paused and clears the old lyrics on the track change.
 4. Verify phone calls, Siri and navigation still behave correctly. The new bridge sends a music
    pause on explicit source changes; it does not close or globally mute the CarPlay audio sink.
 5. Disconnect the phone. Check the old title and cover clear, controls fail instead of claiming

@@ -43,7 +43,7 @@ class LocalMfiAuthenticationClient private constructor(
     companion object {
         /** Private app directory loaded only when local authentication is selected. */
         const val DIRECTORY = "offline-mfi"
-        private const val MAX_FILE_BYTES = 16 * 1024
+        internal const val MAX_FILE_BYTES = 16 * 1024
 
         fun load(directory: File, onSignature: (Int) -> Unit = {}): LocalMfiAuthenticationClient {
             require(directory.isDirectory) { "Offline MFi directory is missing or invalid" }

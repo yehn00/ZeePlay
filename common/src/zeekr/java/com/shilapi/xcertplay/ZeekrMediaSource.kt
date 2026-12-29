@@ -33,7 +33,7 @@ internal class ZeekrMediaSource(
     private data class Snapshot(val info: CarPlayNowPlaying = CarPlayNowPlaying(), val artwork: Bitmap? = null,
         val positionAt: Long = SystemClock.elapsedRealtime())
     private data class Publication(val info: CarPlayNowPlaying = CarPlayNowPlaying(), val artwork: Uri? = null,
-        val positionAt: Long = SystemClock.elapsedRealtime())
+        val positionAt: Long = SystemClock.elapsedRealtime(), val lyrics: ZeekrTimedLyrics = ZeekrTimedLyrics.EMPTY)
     @Volatile private var snapshot = Snapshot()
     @Volatile private var closed = false
     private val publishQueued = AtomicBoolean()
@@ -48,15 +48,22 @@ internal class ZeekrMediaSource(
     private var core: IBinder? = null // worker only, including the fields below
     private var serviceListener: IBinder? = null
     private var media: IBinder? = null
+    private var mediaPart: IBinder? = null
     private var token: IBinder? = null
     @Volatile private var epoch = 0
     @Volatile private var registrationOwner: Any? = null
     private var registered = false
+    private var registrationAttempts = 0
+    private var registrationDeadline: Runnable? = null
     private var initAttempts = 0
     private var initOutstanding = false
     private var initRetry: Runnable? = null
     private var initDeadline: Runnable? = null
     private var previous: Snapshot? = null
+    private var publishedLyrics = ""
+    private var publishedLine = ""
+    private var routedProgressRefused = false
+    private var publishRetry: Runnable? = null
     private var cover: Bitmap? = null
     @Volatile private var publication = Publication()
     private var coverUri: Uri? = null
@@ -64,7 +71,12 @@ internal class ZeekrMediaSource(
     private val coverFiles = ArrayDeque<File>()
     private val autoSelect = ZeekrInteractionSettings.autoSelect(context)
     private val controlsEnabled = ZeekrInteractionSettings.controlsEnabled(context)
+    private val lyricsEnabled = ZeekrInteractionSettings.lyricsEnabled(context)
+    private val lyrics = lazy {
+        if (lyricsEnabled) ZeekrMediaLyrics(context, worker, ::queuePublish) else null
+    }
     private var yielded = false
+    private var lastAutoSelectionWasPlaying = false
     private var lastFocusState: String? = null
     private val folder = File(context.cacheDir, "zeekr-artwork/${UUID.randomUUID()}")
     /**
@@ -84,14 +96,12 @@ internal class ZeekrMediaSource(
         override fun run() {
             if (closed || token == null || media == null || !snapshot.info.playing) return
             safely("progress") {
-                val current = snapshot
-                mediaCommand(11) { it.writeLong(position(current.info, current.positionAt)) }
-                ensureFocusHeld()
-                worker.postDelayed(this, 1000L)
+                pushProgress()
+                publishPlaybackDetails(metadataChanged = false)
             }
+            worker.postDelayed(this, 1000L)
         }
     }
-
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
             note("CoreService connected")
@@ -116,7 +126,7 @@ internal class ZeekrMediaSource(
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
             worker.post {
                 if (closed) return@post
-                if (routerDescriptor == ZeekrMediaProtocol.CORE && registered) {
+                if (routerDescriptor == ZeekrMediaProtocol.CORE && token != null && media != null) {
                     note("CoreService recovered before fallback connected")
                     main.post { stopDirectBinding() }
                     return@post
@@ -191,7 +201,8 @@ internal class ZeekrMediaSource(
     override fun update(info: CarPlayNowPlaying, artwork: Bitmap?) {
         if (closed) return
         val old = snapshot
-        val anchor = if (old.info.elapsedMillis != info.elapsedMillis || old.info.playing != info.playing)
+        val anchor = if (old.info.elapsedMillis != info.elapsedMillis || old.info.playing != info.playing ||
+            old.info.title != info.title || old.info.artist != info.artist || old.info.sourceApp != info.sourceApp)
             SystemClock.elapsedRealtime() else old.positionAt
         if (old.info.playing != info.playing) note("nowplaying playing=${info.playing}")
         snapshot = Snapshot(info, artwork, anchor)
@@ -204,11 +215,12 @@ internal class ZeekrMediaSource(
         stopDirectBinding()
         if (!workerDelegate.isInitialized()) return
         worker.post {
+            if (lyrics.isInitialized()) lyrics.value?.close()
             val oldToken = token
             val oldMedia = media
             val oldCore = core
             val oldListener = serviceListener
-            invalidate()
+            invalidate() // also deletes the desktop startup entry
             if (oldMedia != null && oldToken != null) safely("clear playback") {
                 ZeekrMediaProtocol.command(oldMedia, ZeekrMediaProtocol.MEDIA, 7) {
                     it.writeStrongBinder(oldToken); it.writeStrongBinder(playbackInfo)
@@ -235,9 +247,16 @@ internal class ZeekrMediaSource(
     }
 
     private fun invalidate() {
+        val oldPart = mediaPart
+        val oldToken = token
+        if (oldPart != null && oldToken != null) safely("delete startup") { deleteStartup(oldPart, oldToken) }
         worker.removeCallbacks(progressTick)
         worker.removeCallbacks(focusTick)
+        publishRetry?.let(worker::removeCallbacks)
+        publishRetry = null
         cancelInitWait()
+        cancelRegistrationDeadline()
+        registrationAttempts = 0
         initAttempts = 0
         initOutstanding = false
         epoch++
@@ -247,8 +266,12 @@ internal class ZeekrMediaSource(
         core = null
         serviceListener = null
         media = null
+        mediaPart = null
         token = null
         previous = null
+        routedProgressRefused = false
+        lastAutoSelectionWasPlaying = false
+        yielded = false
     }
 
     private fun initialize(service: IBinder) = safely("initialize") {
@@ -277,7 +300,17 @@ internal class ZeekrMediaSource(
                     worker.post {
                         if (valid(generation) && name == "mediacenter") {
                             registrationOwner = null
+                            cancelRegistrationDeadline()
+                            registrationAttempts = 0
+                            val oldPart = mediaPart; val oldToken = token
+                            if (oldPart != null && oldToken != null) safely("delete startup") {
+                                deleteStartup(oldPart, oldToken)
+                            }
+                            mediaPart = null
                             registered = false; token = null; media = null; previous = null
+                            routedProgressRefused = false
+                            lastAutoSelectionWasPlaying = false
+                            yielded = false
                             worker.removeCallbacks(progressTick)
                             worker.removeCallbacks(focusTick)
                             initDeadline?.let { worker.removeCallbacks(it) }
@@ -345,23 +378,49 @@ internal class ZeekrMediaSource(
 
     private fun valid(generation: Int) = !closed && epoch == generation
 
-    private fun register(generation: Int) = safely("register") {
-        if (registered) return@safely
+    private fun cancelRegistrationDeadline() {
+        registrationDeadline?.let(worker::removeCallbacks)
+        registrationDeadline = null
+    }
+
+    private fun register(generation: Int): Unit = safely("register") {
+        if (registered || registrationAttempts >= 3) return@safely
         val service = router ?: return@safely
         registered = true
+        registrationAttempts++
         val owner = Any().also { registrationOwner = it }
         fun current() = valid(generation) && registrationOwner === owner
-        var newToken: IBinder? = null
+        val newToken = java.util.concurrent.atomic.AtomicReference<IBinder?>()
         var newMedia: IBinder? = null
-        fun complete() {
-            val receivedToken = newToken ?: return
-            val receivedMedia = newMedia ?: return
+        var completed = false
+        val deadline = Runnable {
             if (current()) {
+                registrationDeadline = null
+                registrationOwner = null
+                registered = false
+                note("registration incomplete attempt=$registrationAttempts")
+                if (registrationAttempts < 3) register(generation)
+                else if (routerDescriptor == ZeekrMediaProtocol.CORE) startDirect()
+            }
+        }
+        registrationDeadline = deadline
+        worker.postDelayed(deadline, 5_000L)
+        fun complete() {
+            if (completed) return
+            val receivedToken = newToken.get() ?: return
+            val receivedMedia = newMedia ?: return
+            completed = true
+            if (current()) {
+                cancelRegistrationDeadline()
                 token = receivedToken
                 media = receivedMedia
                 ready()
-            } else safely("discard stale registration") {
-                ZeekrMediaProtocol.command(receivedMedia, ZeekrMediaProtocol.MEDIA, 5) { it.writeStrongBinder(receivedToken) }
+            } else {
+                // Firmware can reuse the same token while a replacement registration is pending.
+                if (!closed && registrationOwner != null && token == null) return
+                if (token != receivedToken || media != receivedMedia) safely("discard stale registration") {
+                    ZeekrMediaProtocol.command(receivedMedia, ZeekrMediaProtocol.MEDIA, 5) { it.writeStrongBinder(receivedToken) }
+                }
             }
         }
         val music = createZeekrMusicClient(
@@ -378,13 +437,14 @@ internal class ZeekrMediaSource(
                     }
                 }
             },
+            log = ::note,
         )
         val tokenReceiver = ZeekrCallbackBinder(ZeekrMediaProtocol.TOKEN_CALLBACK) { code, data, reply ->
             if (code != 1) return@ZeekrCallbackBinder false
             val received = data.readStrongBinder()
             worker.post {
                 if (current()) note("registration token received present=${received != null}")
-                newToken = received
+                newToken.set(received)
                 complete()
             }
             reply?.writeNoException()
@@ -401,8 +461,6 @@ internal class ZeekrMediaSource(
         val packageName = if (user == 0) context.packageName else "${context.packageName}:$user"
         val status = ZeekrMediaProtocol.route(service, "mediaCenterRegisterMusicNew", packageName, registration, routerDescriptor)
         if (status != 200) {
-            registered = false
-            registrationOwner = null
             note("registration rejected code=$status")
             return@safely
         }
@@ -424,7 +482,7 @@ internal class ZeekrMediaSource(
                     }
                     reply?.writeNoException()
                 }
-                1 -> { reply?.writeNoException(); reply?.writeStrongBinder(newToken) }
+                1 -> { reply?.writeNoException(); reply?.writeStrongBinder(newToken.get()) }
                 else -> return@ZeekrCallbackBinder false
             }
             true
@@ -435,17 +493,73 @@ internal class ZeekrMediaSource(
 
     private fun ready() = safely("publish source") {
         if (token == null || media == null) return@safely
-        mediaCommand(8) { it.writeIntArray(intArrayOf(ZeekrMediaProtocol.SOURCE)) }
-        note("source registered")
-        // Take the media-center focus from the start like the working bridge, then keep it on a
-        // steady tick: the CarPlay now-playing "playing" flag is unreliable, so progressTick alone
-        // (which only runs while playing) never asserted focus. CoreService re-registers about every
-        // 30 s, so a source the car explicitly took away ([yielded]) is not grabbed back here.
-        // With "Auto-select CarPlay" off the driver picks the source; nothing is claimed for them.
-        if (autoSelect && !yielded) claimSource()
+        safely("register source") {
+            mediaCommand(8) { it.writeIntArray(intArrayOf(ZeekrMediaProtocol.SOURCE)) }
+        }
+        safely("register source types") {
+            mediaCommand(32) { it.writeIntArray(intArrayOf(ZeekrMediaProtocol.SOURCE)) }
+        }
+        note("source registered source=${ZeekrMediaProtocol.SOURCE}")
+        acquireMediaPart()
+        // Registration must republish the last snapshot, even if auto-selection is disabled.
         worker.removeCallbacks(focusTick)
-        worker.postDelayed(focusTick, 1000L)
-        publish()
+        if (autoSelect) worker.postDelayed(focusTick, 1000L)
+        publishWithRetry()
+    }
+
+    /**
+     * Desktop media card: ask the media center for its MediaPart API, then register a startup
+     * entry (launch PendingIntent) so the card can appear and open CarPlay. Failure is non-fatal;
+     * ordinary playback publishing does not depend on it.
+     */
+    private fun acquireMediaPart() = safely("acquire media part") {
+        val service = router ?: return@safely
+        val generation = epoch
+        val owner = registrationOwner
+        val callback = ZeekrCallbackBinder(ZeekrMediaProtocol.PART_CALLBACK) { code, data, reply ->
+            if (code != 1) return@ZeekrCallbackBinder false
+            val part = data.readStrongBinder()
+            reply?.writeNoException()
+            if (part != null) worker.post {
+                if (valid(generation) && registrationOwner === owner) safely("desktop startup") {
+                    val identity = token ?: return@safely
+                    mediaPart = part // assign first: a rejected/odd reply must not leak the entry
+                    updateStartup(part, identity)
+                    note("desktop-startup-registered")
+                }
+            }
+            true
+        }
+        // Parameter is a protobuf message with field 1 = empty string, as the SDK sends it.
+        val status = ZeekrMediaProtocol.route(service, "mediaCenterUpdateMediaPart",
+            byteArrayOf(10, 0), callback, routerDescriptor)
+        note("media part request code=$status")
+    }
+
+    private fun updateStartup(part: IBinder, identity: IBinder) {
+        val accepted = ZeekrMediaProtocol.call(part, ZeekrMediaProtocol.MEDIA_PART, 3, {
+            it.writeStrongBinder(identity)
+            it.writeInt(1)
+            launchPendingIntent(0).writeToParcel(it, 0)
+            it.writeInt(0)
+        }) { it.readInt() != 0 }
+        check(accepted) { "updateStartup rejected" }
+    }
+
+    private fun deleteStartup(part: IBinder, identity: IBinder) {
+        val accepted = ZeekrMediaProtocol.call(part, ZeekrMediaProtocol.MEDIA_PART, 5, {
+            it.writeStrongBinder(identity)
+        }) { it.readInt() != 0 }
+        check(accepted) { "deleteStartup rejected" }
+    }
+
+    private fun launchPendingIntent(display: Int): PendingIntent {
+        val intent = Intent(context, CarPlayHostActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val options = ActivityOptions.makeBasic().apply {
+            if (Build.VERSION.SDK_INT >= 26 && display >= 0) launchDisplayId = display
+        }
+        return PendingIntent.getActivity(context, display, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE, options.toBundle())
     }
 
     private fun control(generation: Int, command: Int): Boolean {
@@ -479,34 +593,50 @@ internal class ZeekrMediaSource(
     }.getOrDefault("unknown")
 
     /**
-     * Hold the media focus like the working media bridge: re-acquire on every PLAYING tick instead of
-     * only on the rising edge. The CarPlay media stream flaps play/pause, and the car's own source UI
-     * can steal selection, so a single requestPlay does not stick (focus=empty). We re-claim whenever
-     * we are not the selected source, unless the car explicitly revoked focus (yielded via focusLost).
+     * Recover an empty source after the media center loses its selection. Progress does not
+     * override another selected source or an explicit focus-loss callback.
      */
     private fun ensureFocusHeld() {
-        if (yielded) return
+        if (!autoSelect || yielded) return
         val state = queryFocusState()
-        // Nobody selected: take it. Another source selected: only fight for it while CarPlay plays,
-        // so the steady focusTick never overrides a source the driver picked (radio, USB, ...).
-        // With "Auto-select CarPlay" off nothing is taken automatically; the focus state is still logged.
-        val reclaim = autoSelect && (state == "empty" || (state == "other" && snapshot.info.playing))
-        if (reclaim) runCatching { claimSource() }
+        // A known competing source is a driver choice. Only explicit CarPlay Play may override it.
+        if (state == "empty") runCatching { claimSource() }
         if (state != lastFocusState) { lastFocusState = state; note("source focus=$state") }
     }
 
     private fun queuePublish() {
         if (publishQueued.compareAndSet(false, true)) worker.post {
             publishQueued.set(false)
-            if (!closed) safely("update") { publish() }
+            publishWithRetry()
+        }
+    }
+
+    private fun publishWithRetry() {
+        val owner = registrationOwner ?: return
+        try {
+            publish()
+            publishRetry?.let(worker::removeCallbacks)
+            publishRetry = null
+        } catch (error: Exception) {
+            note("update failed: ${error.javaClass.simpleName}")
+            if (publishRetry != null) return
+            val retry = Runnable {
+                publishRetry = null
+                if (!closed && registrationOwner === owner) safely("retry playback snapshot") { publish() }
+            }
+            publishRetry = retry
+            worker.postDelayed(retry, 400)
         }
     }
 
     private fun publish() {
         if (closed || token == null || media == null) return
         val next = snapshot
-        if (previous?.info?.playing == false && next.info.playing) yielded = false
-        if (autoSelect && !yielded && next.info.playing && previous?.info?.playing != true) claimSource()
+        val startedPlaying = next.info.playing && !lastAutoSelectionWasPlaying
+        lastAutoSelectionWasPlaying = next.info.playing
+        if (autoSelect && !yielded && startedPlaying) {
+            safely("select on playback start") { claimSource() }
+        }
         if (next.artwork !== cover) {
             cover = next.artwork
             var pendingFile: File? = null
@@ -528,17 +658,49 @@ internal class ZeekrMediaSource(
                 note("artwork unavailable: ${it.javaClass.simpleName}")
             }.getOrNull()
         }
-        publication = Publication(next.info, coverUri, next.positionAt)
+        val nextLyrics = lyrics.value?.forTrack(next.info) ?: ZeekrTimedLyrics.EMPTY
+        val lyricsChanged = publishedLyrics != nextLyrics.text
+        publication = Publication(next.info, coverUri, next.positionAt, nextLyrics)
         val old = previous
-        if (old == null || old.info.copy(elapsedMillis = null) != next.info.copy(elapsedMillis = null) || old.artwork !== next.artwork) {
-            mediaCommand(7) { it.writeStrongBinder(playbackInfo) }
-        }
-        if (old == null || old.info.elapsedMillis != next.info.elapsedMillis) {
-            mediaCommand(11) { it.writeLong(position(next.info, next.positionAt)) }
-        }
+        val trackChanged = old == null || zeekrTrackId(old.info) != zeekrTrackId(next.info)
+        if (trackChanged) publishedLine = ""
+        publishPlaybackDetails(metadataChanged = old == null || old.info.copy(elapsedMillis = null) != next.info.copy(elapsedMillis = null) ||
+            old.artwork !== next.artwork || lyricsChanged)
+        publishedLyrics = nextLyrics.text
+        if (old == null || trackChanged || old.positionAt != next.positionAt || old.info.elapsedMillis != next.info.elapsedMillis ||
+            lyricsChanged) pushProgress()
         previous = next
         worker.removeCallbacks(progressTick)
         if (next.info.playing) worker.postDelayed(progressTick, 1000L)
+    }
+
+    private fun publishPlaybackDetails(metadataChanged: Boolean) {
+        val current = publication
+        val line = if (lyricsEnabled) current.lyrics.lineAt(position(current.info, current.positionAt)) else ""
+        val lineChanged = line != publishedLine
+        if (!metadataChanged && !lineChanged) return
+        // ZCarPlay refreshes the full playback info before notifying the car of a new lyric line.
+        mediaCommand(ZeekrMediaProtocol.TX_UPDATE_PLAYBACK_STATE) { it.writeStrongBinder(playbackInfo) }
+        if (lineChanged) {
+            if (line.isNotBlank()) mediaCommand(15) { it.writeString(line) }
+            publishedLine = line
+        }
+    }
+
+    private fun pushProgress() {
+        val current = publication
+        val elapsed = position(current.info, current.positionAt)
+        safely("progress transaction") { mediaCommand(ZeekrMediaProtocol.TX_UPDATE_CURRENT_PROGRESS) { it.writeLong(elapsed) } }
+        if (!lyricsEnabled || current.info.title.isNullOrBlank()) return
+        val service = router ?: return
+        val client = token ?: return
+        if (!routedProgressRefused) {
+            routedProgressRefused = runCatching {
+                val status = ZeekrMediaProtocol.route(service, "mediaCenterUpdateCurrentProgress",
+                    ZeekrMediaProtocol.progressMessage(elapsed), client, routerDescriptor)
+                check(status == 0 || status == 200)
+            }.onFailure { note("routed progress unavailable; retaining standard progress transaction") }.isFailure
+        }
     }
 
     private fun position(info: CarPlayNowPlaying, anchor: Long): Long {
@@ -554,8 +716,10 @@ internal class ZeekrMediaSource(
             it.writeStrongBinder(identity); write(it)
         }) {
             when (code) {
-                5, 6, 7 -> it.readInt() != 0
-                8, 9, 11 -> true // These OEM methods return void, with no int in the reply.
+                5, ZeekrMediaProtocol.TX_REQUEST_PLAY, 32 -> it.readInt() != 0
+                ZeekrMediaProtocol.TX_UPDATE_PLAYBACK_STATE -> it.dataAvail() == 0 || it.readInt() != 0
+                8, ZeekrMediaProtocol.TX_UPDATE_CURRENT_SOURCE_TYPE, ZeekrMediaProtocol.TX_UPDATE_CURRENT_PROGRESS, 15 -> true // No result value required after readException().
+                ZeekrMediaProtocol.TX_DECLARE_SUPPORT_COLLECT -> it.dataAvail() == 0 || it.readInt() != 0
                 else -> error("Unknown media reply contract $code")
             }
         }
@@ -579,14 +743,17 @@ internal class ZeekrMediaSource(
                 } finally { Binder.restoreCallingIdentity(identity) }
             }
         },
-        launch = { display ->
-            val intent = Intent(context, CarPlayHostActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            val options = ActivityOptions.makeBasic().apply {
-                if (Build.VERSION.SDK_INT >= 26 && display >= 0) launchDisplayId = display
-            }
-            PendingIntent.getActivity(context, display, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE, options.toBundle())
-        },
+        launch = { display -> launchPendingIntent(display) },
         available = { !closed },
+        lyrics = { publication.lyrics.text },
+        lyricLine = {
+            val current = publication
+            current.lyrics.lineAt(position(current.info, current.positionAt))
+        },
+        positionMillis = {
+            val current = publication
+            position(current.info, current.positionAt)
+        },
     )
 
     private fun safely(operation: String, action: () -> Unit) {

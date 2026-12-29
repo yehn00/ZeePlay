@@ -55,7 +55,7 @@ class CallSpeakerphoneTest {
         assertTrue(manager.isSpeakerphoneOn)
         assertTrue(diagnostics.joinToString("\n"), diagnostics.any { it.startsWith("Audio: mode entered communication") && it.endsWith("loudspeaker=true") })
 
-        sink!!.stopMicrophoneAndWait(telephony)
+        sink!!.onMicrophoneStopped(telephony)
         @Suppress("DEPRECATION")
         assertFalse(manager.isSpeakerphoneOn)
     }
@@ -69,7 +69,7 @@ class CallSpeakerphoneTest {
         start(speakerphone = true)
         assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, manager.communicationDevice?.type)
 
-        sink!!.stopMicrophoneAndWait(telephony)
+        sink!!.onMicrophoneStopped(telephony)
         assertTrue(manager.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
     }
 
@@ -83,7 +83,7 @@ class CallSpeakerphoneTest {
 
     private fun start(speakerphone: Boolean) {
         sink = AndroidMediaSink(context = context, onAudioDiagnostic = diagnostics::add, callSpeakerphone = { speakerphone })
-        sink!!.startMicrophoneAndWait(telephony, MicrophoneConfig(
+        sink!!.onMicrophoneStarted(telephony, MicrophoneConfig(
             audioType = "telephony",
             sampleRate = 16_000,
             channels = 1,

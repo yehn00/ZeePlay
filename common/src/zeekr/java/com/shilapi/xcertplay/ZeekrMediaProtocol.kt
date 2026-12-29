@@ -16,7 +16,27 @@ internal object ZeekrMediaProtocol {
     const val MEDIA = "com.zeekr.sdk.mediacenter.IMediaCenterSvc"
     const val CLIENT = "com.zeekr.sdk.mediacenter.IZeekrMusicClient"
     const val INFO = "com.zeekr.sdk.mediacenter.IMusicPlaybackInfo"
-    const val SOURCE = 6
+    const val MEDIA_PART = "com.zeekr.sdk.mediacenter.mediapart.IMediaPartClientApiSvc"
+    const val PART_CALLBACK = "com.zeekr.sdk.mediacenter.IMediaPartClientSvcCallBack"
+    const val STATE_RECOVER = "com.zeekr.sdk.mediacenter.staterecover.IStateRecoverApiSvc"
+    const val RECOVERY_LISTENER = "com.zeekr.sdk.mediacenter.staterecover.IMusicRecoveryListener"
+    // Observed IMediaCenterSvc transaction codes (aligned with XSFMediaCenter).
+    const val TX_REQUEST_PLAY = 6
+    const val TX_UPDATE_PLAYBACK_STATE = 7
+    const val TX_UPDATE_CURRENT_SOURCE_TYPE = 9
+    const val TX_UPDATE_PLAYLIST = 10
+    const val TX_UPDATE_CURRENT_PROGRESS = 11
+    const val TX_DECLARE_SUPPORT_COLLECT = 16
+    const val TX_GET_STATE_BINDER = 33
+    const val TX_GET_MEDIA_CONTROLLER_API = 35
+    // Observed IStateRecoverApiSvc transaction codes.
+    const val TX_SR_REGISTER_RECOVERY_INTENT = 1
+    const val TX_SR_GET_RECOVERY_INFO = 4
+    const val TX_SR_SET_CALLBACK = 5
+    const val TX_SR_ON_COMPLETE = 6
+    // 38 is the CarPlay source type; the media center only matches lyrics and shows the
+    // desktop card for it. 6 (generic music) was ignored as an ordinary source.
+    const val SOURCE = 38
 
     fun <T> call(binder: IBinder, descriptor: String, code: Int,
         write: (Parcel) -> Unit = {}, read: (Parcel) -> T): T {
@@ -39,13 +59,16 @@ internal object ZeekrMediaProtocol {
 
     /** Both CoreService and the exported media support service accept the same envelope. */
     fun route(core: IBinder, method: String, parameter: String, callback: IBinder,
+        descriptor: String = CORE): Int = route(core, method, stringMessage(parameter), callback, descriptor)
+
+    fun route(core: IBinder, method: String, parameter: ByteArray, callback: IBinder,
         descriptor: String = CORE): Int =
         call(core, descriptor, if (descriptor == SUPPORT) 3 else 6, { request ->
             request.writeInt(1)
             request.writeString("mediacenter")
             request.writeString("ZeekrMediaCenterAPI")
             request.writeString(method)
-            request.writeByteArray(stringMessage(parameter))
+            request.writeByteArray(parameter)
             request.writeByteArray(null)
             request.writeStrongBinder(callback)
         }) { reply ->
@@ -63,6 +86,16 @@ internal object ZeekrMediaProtocol {
             write(bytes)
         }.toByteArray()
     }
+
+    fun progressMessage(positionMillis: Long): ByteArray = ByteArrayOutputStream().apply {
+        write(8)
+        var value = positionMillis.coerceAtLeast(0L)
+        while (value > 127L) {
+            write((value.toInt() and 127) or 128)
+            value = value ushr 7
+        }
+        write(value.toInt())
+    }.toByteArray()
 
     fun readStringMessage(bytes: ByteArray?): String {
         require(bytes != null && bytes.size <= 65536 && bytes.firstOrNull() == 10.toByte())

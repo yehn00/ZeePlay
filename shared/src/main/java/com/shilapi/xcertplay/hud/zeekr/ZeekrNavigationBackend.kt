@@ -4,13 +4,14 @@
  * Zeekr backend. HUD guidance is sent as AMap standard broadcasts
  * (ZeekrHudMessage) to the Zeekr nav/HUD/launcher receivers, fed from the
  * engine's iAP2 RouteGuidance parse. Vehicle data comes from ZeekrVehicleStatus;
- * wheel speed from ZeekrWheelSpeed. The 780x244 HAB pixel path and the ECARX
- * DimInteraction SDK path remain for the on-car step.
+ * wheel speed from ZeekrWheelSpeed. Pixel projection is owned by the host's
+ * HUD display; this backend publishes navigation data through the SDK and broadcasts.
  */
 package com.shilapi.xcertplay.hud.zeekr
 
 import android.content.Context
 import android.util.Log
+import com.shilapi.xcertplay.SharedEdition
 import com.shilapi.xcertplay.hud.BydHudRouteState
 import com.shilapi.xcertplay.hud.NavigationHudBackend
 import com.shilapi.xcertplay.iap2.wire.Iap2Frame
@@ -22,16 +23,16 @@ object ZeekrNavigationBackend : NavigationHudBackend {
     override val id = "zeekr"
 
     @Volatile private var app: Context? = null
-    @Volatile private var hud: ZeekrHabHudOutput? = null
-    private val route = BydHudRouteState(followSource = true)
+    private val route = BydHudRouteState()
     @Volatile private var sdk: ZeekrHudSdk? = null
     private var hudActive = false
 
     override fun start(context: Context) {
         app = context.applicationContext
-        if (hud == null) {
-            ZeekrDisplayRouter.clusterDisplay(context) // logs the pick; AR-HUD pixel path is on-car
-            hud = ZeekrHabHudOutput().also { if (!it.start()) Log.w(TAG, "HAB pixel output not up (SDK/broadcast still active)") }
+        // The Zeekr edition's CarPlay session owns its vehicle media source and controls.
+        // Keep the legacy bridge only for runtime Zeekr detection in other editions.
+        if (!SharedEdition.ZEEKR) {
+            runCatching { com.shilapi.xcertplay.media.ZeekrMediaCentreService.start(context.applicationContext) }
         }
         if (sdk == null) {
             sdk = ZeekrHudSdk(context.applicationContext) { tag, msg -> Log.i(TAG, "sdk/$tag: $msg") }.also {
@@ -50,8 +51,7 @@ object ZeekrNavigationBackend : NavigationHudBackend {
         if (g != null) {
             val apple = route.currentApple()
             val guidance = ZeekrHudGuidance(
-                // AMap NEW_ICON vocabulary, not ours (one apart: unconverted, left and right were swapped).
-                icon = ZeekrHudTurnId.amapIcon(g.gaode),
+                icon = g.gaode,
                 roundaboutExit = roundaboutExitOf(g.gaode),
                 distanceMeters = g.distanceMeters,
                 road = g.road,
@@ -72,8 +72,10 @@ object ZeekrNavigationBackend : NavigationHudBackend {
             app?.let { ZeekrHudBroadcaster.send(it, ZeekrHudMessage.ended()) }
             hudActive = false
         }
-        hud?.close(); hud = null
         sdk?.end(); sdk = null
+        if (!SharedEdition.ZEEKR) {
+            app?.let { runCatching { com.shilapi.xcertplay.media.ZeekrMediaCentreService.stop(it) } }
+        }
     }
 
     override fun setClusterStreamControl(control: (Boolean) -> Unit) { /* cluster map stream: on-car */ }

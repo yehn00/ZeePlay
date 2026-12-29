@@ -6,6 +6,7 @@ import android.os.HandlerThread
 import android.util.Log
 import com.shilapi.xcertplay.hud.CarPlayCallCard
 import com.shilapi.xcertplay.hud.CarPlayCallEvents
+import com.shilapi.xcertplay.hud.zeekr.EcarxReflect
 import java.lang.reflect.Proxy
 
 /**
@@ -84,10 +85,9 @@ internal object ZeekrClusterCall {
         phone?.let { return it }
         val context = app ?: return null
         return runCatching {
-            val dimCls = Class.forName("$PKG.DimInteraction")
-            val dim = dimCls.getMethod("create", Context::class.java).invoke(null, context)
+            val dim = EcarxReflect.createInstance("$PKG.DimInteraction", context)
                 ?: error("DimInteraction.create returned null")
-            val target = dimCls.getMethod("getPhoneCallInteraction").invoke(dim)
+            val target = EcarxReflect.invokeZeroArg(dim, listOf("getPhoneCallInteraction", "PhoneCallInteraction", "PhoneCall"))
                 ?: error("no phone call interaction")
             val phoneCls = Class.forName("$PKG.IPhoneCallInteraction")
             infoCls = Class.forName("$PKG.IPhoneCallInteraction\$ICallInfo")
@@ -104,8 +104,16 @@ internal object ZeekrClusterCall {
                     }
                 }
             }
-            updateCallInfo = phoneCls.getMethod("updateCallInfo", infoCls)
-            phoneCls.getMethod("registerPhoneCallback", callbackCls).invoke(target, listener)
+            updateCallInfo = phoneCls.methods.firstOrNull { m ->
+                m.name.equals("updateCallInfo", ignoreCase = true) && m.parameterCount == 1
+            } ?: phoneCls.getMethod("updateCallInfo", infoCls)
+            val register = phoneCls.methods.firstOrNull { m ->
+                m.name.equals("registerPhoneCallback", ignoreCase = true) && m.parameterCount == 1
+            } ?: phoneCls.methods.firstOrNull { m ->
+                m.name.contains("Callback", ignoreCase = true) && m.parameterCount == 1 &&
+                    m.parameterTypes[0].isAssignableFrom(callbackCls)
+            } ?: phoneCls.getMethod("registerPhoneCallback", callbackCls)
+            register.invoke(target, listener)
             callback = listener
             phone = target
             WheelKeyLog.note("Cluster call: connected")

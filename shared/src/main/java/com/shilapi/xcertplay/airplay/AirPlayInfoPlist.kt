@@ -22,6 +22,11 @@ object AirPlayInfoPlist {
     const val STREAM_TYPE_CARD_SCREEN = 1111
     const val STREAM_TYPE_MAP_SCREEN = 1112
 
+    // The car-drawn cluster panel declared with the vehicle-state protocol ([displayPanels]).
+    // Tarmac uses ...0003 here; in ZeePlay that is the HUD card's UUID, so the panel takes
+    // the next free suffix instead of colliding with a declared display.
+    private const val CLUSTER_PANEL_UID = "b7e6c5a0-5555-4000-8000-000000000005"
+
     private const val STREAM_TYPE_MAIN_SCREEN = 110
     private const val STREAM_TYPE_ALT_SCREEN = 111
     private const val DISPLAY_FEATURE_KNOBS = 0x02
@@ -75,7 +80,6 @@ object AirPlayInfoPlist {
                         CarPlayClusterDisplay.hudMapPixels(
                             config.hudMapWidthPixels, config.hudMapHeightPixels,
                             config.hudMapMarkerHorizontal, config.hudMapMarkerVertical, d,
-                            safeArea = config.hudMapSafeArea,
                         )
                     } else {
                         CarPlayClusterDisplay.hudMap(
@@ -103,8 +107,8 @@ object AirPlayInfoPlist {
         )
         if (!config.disableAudioOutput) {
             info["audioLatencies"] = audioLatencies()
-            info["audioFormats"] = audioFormats(config.entertainmentSampleRate, config.microphone, config.mainBufferedAudio, config.microphoneOpus,
-                config.speechWithout8And16Khz, config.callAtCallRate, config.apacOffer)
+            info["audioFormats"] = audioFormats(config.entertainmentSampleRate, config.microphone, config.bufferedAudioOutputEnabled, config.microphoneOpus,
+                config.speechWithout8And16Khz, config.callAtCallRate, config.dolbyBufferedOffer)
         }
         info["extendedFeatures"] = listOf("vocoderInfo", "enhancedRequestCarUI")
         info["displays"] = displays
@@ -128,13 +132,52 @@ object AirPlayInfoPlist {
         }
         if (config.hevc) info["hevcInfo"] = emptyMap<String, Any?>()
         // With the mainBuffered session feature the iPhone requires this key; an empty dictionary is accepted.
-        if (config.bufferedAudioOutputEnabled) info["mainBufferedInfo"] = emptyMap<String, Any?>()
+        if (config.bufferedAudioOutputEnabled) {
+            info["mainBufferedInfo"] = if (config.dolbyBufferedOffer.isEmpty()) emptyMap()
+            else mapOf("DCXEnabled" to true)
+        }
         if (config.videoInCar) {
             // The iPhone tears down a session that enables videoPlayback without this key.
             val legacy = features(config)
             info["videoPlaybackInfo"] = VideoInCar.info(legacy, VideoInCar.allowed)
         }
         return info
+    }
+
+    /**
+     * The panels the car's screens show, declared in /info only once SETUP has enabled the
+     * vehicle-state protocol (CarPlay Ultra experiment, [AirPlayConfig.ultraEnabled]): one
+     * panel per declared display with its stream, plus a cluster panel the car draws itself
+     * (`showsInstruments`, a display plugin and no stream). [build] never adds these, so
+     * with the experiment off /info is unchanged. Only the cluster display ([ALT_UUID])
+     * shows instruments; the HUD card/map displays are plain panels. Based on LIVI by
+     * Lasse Heitgres (https://github.com/f-io/LIVI), livi-cp/src/info.rs `add_display_panels`,
+     * as ported by Tarmac.
+     */
+    fun displayPanels(info: Map<String, Any?>): List<Map<String, Any?>> {
+        val displays = (info["displays"] as? List<*>).orEmpty().filterIsInstance<Map<*, *>>()
+        fun isCluster(d: Map<*, *>) = (d["uuid"] as? String).equals(ALT_UUID, ignoreCase = true)
+        fun panel(d: Map<*, *>, uid: String, streams: List<String>, instruments: Boolean, plugin: Boolean) =
+            linkedMapOf<String, Any?>(
+                "uid" to uid,
+                "widthPixels" to (d["widthPixels"] ?: 0),
+                "heightPixels" to (d["heightPixels"] ?: 0),
+                "widthPhysical" to (d["widthPhysical"] ?: 0),
+                "heightPhysical" to (d["heightPhysical"] ?: 0),
+                "properties" to if (instruments) listOf("showsInstruments") else emptyList<String>(),
+                "initialVideoStreams" to streams.map {
+                    linkedMapOf("uuid" to it, "originXPixels" to 0, "originYPixels" to 0, "zIndex" to 0)
+                },
+            ).apply {
+                if (plugin) this["displayPlugins"] =
+                    listOf(linkedMapOf("uid" to "$CLUSTER_PANEL_UID-plugin", "videoStreams" to streams))
+            }
+        val panels = displays.mapNotNull { d ->
+            val uuid = d["uuid"] as? String ?: return@mapNotNull null
+            panel(d, "$uuid-panel", listOf(uuid), isCluster(d), plugin = false)
+        }
+        val sized = displays.firstOrNull(::isCluster) ?: displays.firstOrNull() ?: return panels
+        return panels + panel(sized, "$CLUSTER_PANEL_UID-panel", emptyList(), instruments = true, plugin = true)
     }
 
     private fun resource(resourceId: Int): Map<String, Any?> = linkedMapOf(
@@ -179,7 +222,7 @@ object AirPlayInfoPlist {
         microphoneOpus: Boolean = true,
         speechWithout8And16Khz: Boolean = false,
         callAtCallRate: Boolean = false,
-        apacOffer: Int = ApacProbe.OFF,
+        dolbyBufferedOffer: List<Int> = emptyList(),
     ): List<Map<String, Any?>> {
         fun format(type: Int, audioType: String, outputFormats: Int, inputFormats: Int? = null): Map<String, Any?> {
             val entry = linkedMapOf<String, Any?>(
@@ -188,17 +231,6 @@ object AirPlayInfoPlist {
                 "audioOutputFormats" to outputFormats,
             )
             if (inputFormats != null) entry["audioInputFormats"] = inputFormats
-            return entry
-        }
-        // Experimental: the music streams also offer spatial audio, in the form ApacProbe's mode names.
-        fun music(type: Int, outputFormats: Int): Map<String, Any?> {
-            if (apacOffer == ApacProbe.OFF) return format(type, "media", outputFormats)
-            val entry = linkedMapOf<String, Any?>(
-                "type" to type,
-                "audioType" to "media",
-                "audioOutputFormats" to ApacProbe.outputFormats(outputFormats, apacOffer),
-            )
-            if (ApacProbe.isIndexList(apacOffer)) entry[ApacProbe.EXTENDED_KEY] = ApacProbe.indexList(outputFormats, apacOffer)
             return entry
         }
 
@@ -229,10 +261,13 @@ object AirPlayInfoPlist {
             format(100, "telephony", telephonyOutput, telephonyInput),
             format(100, "speechRecognition", pcmMono or opus, wirelessInput),
             format(101, "default", speech or opus),
-            music(102, aacLc),
+            format(102, "media", aacLc),
         ) + if (mainBuffered) {
             // The buffered music stream; the iPhone (iOS 27) opened it only with AAC-LC, not PCM or ALAC.
-            listOf(music(BufferedAudioStream.STREAM_TYPE, aacLc))
+            val buffered = format(BufferedAudioStream.STREAM_TYPE, "media",
+                if (dolbyBufferedOffer.isEmpty()) aacLc else 0x400000)
+            listOf(if (dolbyBufferedOffer.isEmpty()) buffered else buffered +
+                ("audioOutputFormatsExtended" to dolbyBufferedOffer.map(Int::toLong)))
         } else emptyList()
     }
 

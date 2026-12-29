@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 
 /**
@@ -33,48 +34,100 @@ import android.util.Log
  * no protected binary touched. Every send logs funcId, the exact bytes and the boolean return to
  * WheelKeyLog so activation is verifiable on the car without a laptop.
  */
-internal class ZeekrEcarxGuidanceStatus(private val context: Context) {
-
+internal class ZeekrEcarxGuidanceStatus(
+    context: Context,
+    private val gateway: EcarxGuidanceGateway = ReflectionEcarxGuidanceGateway(context.applicationContext),
+    private val nowMs: () -> Long = { SystemClock.uptimeMillis() },
+    private val log: (String) -> Unit = { WheelKeyLog.note(it) },
+    private val probeSupport: (Any, EcarxGuidanceGateway) -> Map<Int, Boolean?>? = { fn, gw ->
+        ZeekrEcarxDiagnostics.probeFunctionSupportOnce(fn, gw, log = log)
+    },
+) {
+    private var car: Any? = null
     private var carFunction: Any? = null
-    private var resolved = false
+    private var nextResolveAtMs = 0L
     private var lastSent = -1
     private var lastTla: String? = null
     private var lastTlaLogMs = 0L
 
-    /** Whether guidance active (1) was announced last. */
-    val active: Boolean get() = lastSent == 1
+    private var lastResolveError: String? = null
+    private var lastResolveErrorAtMs = 0L
+    private var lastActiveOutcomeKey: String? = null
+    private var lastActiveOutcomeAtMs = 0L
+    private var lastTlaFailureKey: String? = null
+    private var lastTlaFailureAtMs = 0L
 
-    /** Announce guidance active (1) or stopped (0). No-op if already in that state. */
+    var func1Supported: Boolean? = null
+        private set
+    var func2Supported: Boolean? = null
+        private set
+    var lastError: String? = null
+        private set
+    val hasCar: Boolean get() = car != null
+    val hasCarFunction: Boolean get() = carFunction != null
+    val isActiveSent: Boolean get() = lastSent == 1
+
+    /** Announce guidance active (1) or stopped (0). No-op if already in that state or idle when stopping. */
     fun setActive(active: Boolean) {
         val want = if (active) 1 else 0
-        if (!active) lastTla = null
+        if (!active) {
+            lastTla = null
+            // Never emit a spurious vGuidanceStatus=0 while idle if we never activated guidance.
+            if (lastSent != 1) return
+        }
         if (want == lastSent) return
         val fn = ensureCarFunction() ?: return
         val json = payload(want)
         val bytes = json.toByteArray(Charsets.UTF_8)
-        val rc = runCatching {
-            // boolean setBytesFunctionValue(int funcId, int areaId, byte[] value)
-            val m = fn.javaClass.getMethod(
-                "setBytesFunctionValue",
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                ByteArray::class.java,
-            )
-            m.invoke(fn, FUNC_GUIDANCE_STATUS, ZONE_GLOBAL, bytes)
-        }.onFailure {
-            Log.w(TAG, "guidance-status send failed: ${it.message}")
-            WheelKeyLog.note("Ecarx HUD: guidance-status send FAILED ${it.javaClass.simpleName} (${it.message})")
-        }.getOrNull()
-        if (rc != null) lastSent = want
-        WheelKeyLog.note("Ecarx HUD: guidance-status active=$active funcId=$FUNC_GUIDANCE_STATUS rc=$rc bytes=${bytes.size}")
+        var failure: Throwable? = null
+        val rc = try {
+            gateway.setBytesFunctionValue(fn, FUNC_GUIDANCE_STATUS, ZONE_GLOBAL, bytes)
+        } catch (t: Throwable) {
+            failure = t
+            null
+        }
+        val accepted = (rc as? Boolean) == true
+        if (accepted) {
+            lastSent = want
+            lastError = null
+        } else {
+            lastError = failure?.let(::describeEcarxFailure) ?: "active_rc=$rc"
+        }
+        val outcomeKey = if (failure != null) "err:${describeEcarxFailure(failure)}" else "rc:$rc:$want"
+        val now = nowMs()
+        if (accepted || outcomeKey != lastActiveOutcomeKey || now - lastActiveOutcomeAtMs >= ERROR_THROTTLE_MS) {
+            lastActiveOutcomeKey = outcomeKey
+            lastActiveOutcomeAtMs = now
+            if (failure != null) {
+                val desc = describeEcarxFailure(failure)
+                Log.w(TAG, "guidance-status send failed: $desc")
+                log("Ecarx HUD: guidance-status send FAILED $desc")
+            } else {
+                log("Ecarx HUD: guidance-status active=$active funcId=$FUNC_GUIDANCE_STATUS rc=$rc bytes=${bytes.size}")
+            }
+        }
     }
 
     fun release() {
-        runCatching { carFunction?.let { it.javaClass.getMethod("disconnect").invoke(it) } }
+        if (lastSent == 1) {
+            runCatching { setActive(false) }
+        }
+        car?.let { instance ->
+            runCatching { gateway.disconnectCar(instance) }
+                .onFailure { Log.w(TAG, "Car disconnect failed: ${describeEcarxFailure(it)}") }
+        }
+        gateway.invalidateCache()
+        car = null
         carFunction = null
-        resolved = false
+        nextResolveAtMs = 0L
         lastSent = -1
         lastTla = null
+        lastResolveError = null
+        lastResolveErrorAtMs = 0L
+        lastActiveOutcomeKey = null
+        lastActiveOutcomeAtMs = 0L
+        lastTlaFailureKey = null
+        lastTlaFailureAtMs = 0L
     }
 
     /**
@@ -102,38 +155,47 @@ internal class ZeekrEcarxGuidanceStatus(private val context: Context) {
      * vCurrRoadNameNavingSeN carry data; the rest stay at the byte[0] defaults the stock map emits.
      * [turnType] is the ECARX TurnType code (see ZeekrEcarxTurnId.tla).
      */
-    /**
-     * [remainSeconds]/[remainMeters]: the route's remaining time and distance (vRouteRemain), as the stock
-     * navigation fills them from its routeRemain; 0 when CarPlay has not sent them.
-     */
-    fun updateTurn(turnType: Int, distanceMeters: Int, road: String, remainSeconds: Long = 0, remainMeters: Long = 0) {
-        val key = "$turnType|$distanceMeters|$road|$remainSeconds|$remainMeters"
+    fun updateTurn(turnType: Int, distanceMeters: Int, road: String) {
+        val key = "$turnType|$distanceMeters|$road"
         if (key == lastTla) return
-        lastTla = key
         val fn = ensureCarFunction() ?: return
-        val json = tlaPayload(turnType, distanceMeters, road, remainSeconds, remainMeters)
+        val json = tlaPayload(turnType, distanceMeters, road)
         val bytes = json.toByteArray(Charsets.UTF_8)
-        val rc = runCatching {
-            val m = fn.javaClass.getMethod(
-                "setBytesFunctionValue",
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                ByteArray::class.java,
-            )
-            m.invoke(fn, FUNC_TLA_MAIN_ACTION, ZONE_GLOBAL, bytes)
-        }.onFailure {
-            Log.w(TAG, "tla send failed: ${it.message}")
-            WheelKeyLog.note("Ecarx HUD: tla send FAILED ${it.javaClass.simpleName}")
-        }.getOrNull()
-        val now = android.os.SystemClock.uptimeMillis()
-        if (now - lastTlaLogMs > 3000L) {
-            lastTlaLogMs = now
-            WheelKeyLog.note("Ecarx HUD: tla turn=$turnType dist=$distanceMeters rc=$rc bytes=${bytes.size}")
+        var failure: Throwable? = null
+        val rc = try {
+            gateway.setBytesFunctionValue(fn, FUNC_TLA_MAIN_ACTION, ZONE_GLOBAL, bytes)
+        } catch (t: Throwable) {
+            failure = t
+            null
+        }
+        val accepted = (rc as? Boolean) == true
+        val now = nowMs()
+        if (accepted) {
+            lastTla = key
+            lastTlaFailureKey = null
+            lastError = null
+            if (now - lastTlaLogMs > TLA_HEARTBEAT_MS) {
+                lastTlaLogMs = now
+                log("Ecarx HUD: tla turn=$turnType dist=$distanceMeters rc=$rc bytes=${bytes.size}")
+            }
+            return
+        }
+        val failKey = failure?.let(::describeEcarxFailure) ?: "rc:$rc"
+        lastError = if (failure != null) failKey else "tla_rc=$rc"
+        if (failKey != lastTlaFailureKey || now - lastTlaFailureAtMs >= ERROR_THROTTLE_MS) {
+            lastTlaFailureKey = failKey
+            lastTlaFailureAtMs = now
+            if (failure != null) {
+                Log.w(TAG, "tla send failed: $failKey")
+                log("Ecarx HUD: tla send FAILED $failKey")
+            } else {
+                log("Ecarx HUD: tla turn=$turnType dist=$distanceMeters rc=$rc bytes=${bytes.size}")
+            }
         }
     }
 
     /** Full IdtTLAMainAction Gson JSON; only first-turn fields carry data. */
-    private fun tlaPayload(turn: Int, dist: Int, road: String, remainSeconds: Long, remainMeters: Long): String =
+    private fun tlaPayload(turn: Int, dist: Int, road: String): String =
         "{" +
             "\"isValidate\":false," +
             "\"vChargeStationRemain\":{\"isValidate\":false}," +
@@ -148,7 +210,7 @@ internal class ZeekrEcarxGuidanceStatus(private val context: Context) {
             "\"vPathIDSeN\":{\"value\":0}," +
             "\"vRoadLevelForNavingSeN\":{\"value\":0}," +
             "\"vRoundaboutOutAngle\":{\"value\":0}," +
-            "\"vRouteRemain\":{\"isValidate\":true,\"vRemainDist\":{\"value\":$remainMeters},\"vRemainTime\":{\"value\":$remainSeconds}}," +
+            "\"vRouteRemain\":{\"isValidate\":true,\"vRemainDist\":{\"value\":0},\"vRemainTime\":{\"value\":0}}," +
             "\"vSecondTurn\":{\"value\":0}," +
             "\"vSecondTurnDis\":{\"value\":0}," +
             "\"vViaRemain\":{\"isValidate\":false}" +
@@ -168,26 +230,69 @@ internal class ZeekrEcarxGuidanceStatus(private val context: Context) {
     }
 
     private fun ensureCarFunction(): Any? {
-        if (resolved) return carFunction
-        resolved = true
-        carFunction = runCatching {
-            val carCls = Class.forName("com.ecarx.xui.adaptapi.car.Car")
-            val car = carCls.getMethod("create", Context::class.java)
-                .invoke(null, context.applicationContext) ?: return@runCatching null
-            car.javaClass.getMethod("getICarFunction").invoke(car)
-        }.onFailure {
-            Log.w(TAG, "ICarFunction resolve failed: ${it.message}")
-            WheelKeyLog.note("Ecarx HUD: ICarFunction resolve failed ${it.javaClass.simpleName}")
-        }.getOrNull()
-        return carFunction
+        carFunction?.let { return it }
+        val now = nowMs()
+        if (now < nextResolveAtMs) return null
+        nextResolveAtMs = now + RESOLVE_COOLDOWN_MS
+
+        var failure: Throwable? = null
+        var resolvedFn: Any? = null
+        try {
+            var currentCar = car
+            if (currentCar != null) {
+                resolvedFn = gateway.getICarFunction(currentCar)
+                if (resolvedFn == null) {
+                    runCatching { gateway.disconnectCar(currentCar) }
+                    car = null
+                    currentCar = null
+                }
+            }
+            if (currentCar == null) {
+                currentCar = gateway.createCar()
+                car = currentCar
+                if (currentCar != null) {
+                    resolvedFn = gateway.getICarFunction(currentCar)
+                }
+            }
+        } catch (t: Throwable) {
+            failure = t
+        }
+
+        if (resolvedFn != null) {
+            carFunction = resolvedFn
+            lastResolveError = null
+            lastError = null
+            probeSupport(resolvedFn, gateway)?.let { support ->
+                func1Supported = support[FUNC_GUIDANCE_STATUS]
+                func2Supported = support[FUNC_TLA_MAIN_ACTION]
+            }
+            return resolvedFn
+        }
+
+        val errKey = when {
+            failure != null -> describeEcarxFailure(failure)
+            car == null -> "Car.create_null"
+            else -> "getICarFunction_null"
+        }
+        lastError = errKey
+        if (errKey != lastResolveError || now - lastResolveErrorAtMs >= ERROR_THROTTLE_MS) {
+            lastResolveError = errKey
+            lastResolveErrorAtMs = now
+            Log.w(TAG, "ICarFunction resolve failed: $errKey")
+            log("Ecarx HUD: ICarFunction resolve failed ($errKey)")
+        }
+        return null
     }
 
-    private companion object {
+    companion object {
         private const val TAG = "Zeekr-EcarxGuide"
-        private const val FUNC_GUIDANCE_STATUS = 1342245632   // INavigation.SETTING_FUNC_GUIDANCE_STATUS_UPDATE_INFO
-        private const val FUNC_TLA_MAIN_ACTION = 1342243328   // INavigation.SETTING_FUNC_TLA_MAIN_ACTION_INFO
-        private const val ZONE_GLOBAL = -2147483648           // 0x80000000, Integer.MIN_VALUE
+        const val FUNC_GUIDANCE_STATUS = 1342245632   // INavigation.SETTING_FUNC_GUIDANCE_STATUS_UPDATE_INFO
+        const val FUNC_TLA_MAIN_ACTION = 1342243328   // INavigation.SETTING_FUNC_TLA_MAIN_ACTION_INFO
+        const val ZONE_GLOBAL = -2147483648           // 0x80000000, Integer.MIN_VALUE
         private const val NAVI_ID = "zeeplay"
         private const val ROUTE_UUID = 1
+        private const val RESOLVE_COOLDOWN_MS = 5_000L
+        private const val TLA_HEARTBEAT_MS = 3_000L
+        private const val ERROR_THROTTLE_MS = 30_000L
     }
 }

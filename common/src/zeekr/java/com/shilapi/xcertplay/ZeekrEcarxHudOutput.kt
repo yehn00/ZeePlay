@@ -1,14 +1,11 @@
 package com.shilapi.xcertplay
 
 import android.content.Context
-import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import com.shilapi.xcertplay.hud.ClusterTurnGuidance
-import java.lang.reflect.Array as RArray
-import java.lang.reflect.Method
-import java.lang.reflect.Proxy
 
 /**
  * Zeekr 001 HUD + cluster navigation output via the ECARX adaptapi (zeekr edition only).
@@ -22,260 +19,268 @@ import java.lang.reflect.Proxy
  *   per update:  notifyTurnByTurnStarted()  ->  updateNavigationInfo(info)
  *   on stop:     notifyTurnByTurnStopped()
  *
- * "info" is an INaviInteraction.INavigationInfo. The vendor impl reads it purely through
- * the interface getters and serialises them to JSON, so we satisfy it with a reflection
- * [Proxy] rather than a compile-time dependency on the vendor SDK (clean-room). The HUD
- * arrow is getNavigationTurnId(); we map our CarPlay maneuver to the ECARX id space via
- * [ZeekrEcarxTurnId]. Diagnostics go to the in-app report (WheelKeyLog) so the HUD can be
+ * Diagnostics go to the in-app report (WheelKeyLog) and [HudDiagnosticSink] so the HUD can be
  * debugged on the car without a laptop.
  */
-internal class ZeekrEcarxHudOutput(private val context: Context) : WindshieldHud {
+internal class ZeekrEcarxHudOutput(
+    private val context: Context,
+    private val dimGateway: EcarxDimGateway = ReflectionEcarxDimGateway(context.applicationContext),
+    private val guidanceStatus: ZeekrEcarxGuidanceStatus = ZeekrEcarxGuidanceStatus(context.applicationContext),
+    private val diagSink: HudDiagnosticSink = HudDiagnosticsStore,
+    private val nowMs: () -> Long = { SystemClock.uptimeMillis() },
+    private val log: (String) -> Unit = { WheelKeyLog.note(it) },
+    private val dumpDiagnostics: () -> String? = {
+        ZeekrEcarxDiagnostics.dumpOnce(context.applicationContext.classLoader, log)
+    },
+    private val postToWorker: ((() -> Unit) -> Unit)? = null,
+    private val quitWorker: (() -> Unit)? = null,
+) : WindshieldHud {
 
-    private val thread = HandlerThread("zeekr-ecarx-hud").apply { start() }
-    private val handler = Handler(thread.looper)
-    private val guidanceStatus = ZeekrEcarxGuidanceStatus(context)
+    private var thread: HandlerThread? = null
+    private var workerHandler: Handler? = null
+    private val runOnWorker: (() -> Unit) -> Unit = postToWorker ?: run {
+        val ht = HandlerThread("zeekr-ecarx-hud").apply { start() }
+        val h = Handler(ht.looper)
+        thread = ht
+        workerHandler = h
+        { block -> h.post(block) }
+    }
 
     private var dim: Any? = null
-    private var navi: Any? = null
-    private var naviInfoCls: Class<*>? = null
+    private var navi: EcarxDimGateway.NaviHandle? = null
     @Volatile private var connected = false
-    private var released = false
+    @Volatile private var released = false
     private var connecting = false
+    private var nextConnectAttemptAt = 0L
+    private var nextBindAttemptAt = 0L
     private var tbtStarted = false
+    private var guidanceActive = false
     private var announced = false
+    private var diagDumped = false
     private var lastTurnId = Int.MIN_VALUE
-    private var guidanceStartMs = 0L
     private var lastLogMs = 0L
-
-    // Cached INaviInteraction methods, resolved once the navi handle is obtained.
-    private var mUpdateNavInfo: Method? = null
-    private var mUpdateEtaInfo: Method? = null
-    private var etaInfoCls: Class<*>? = null
-    private var mTbtStart: Method? = null
-    private var mTbtStop: Method? = null
+    private var lastGuidance: ClusterTurnGuidance? = null
+    private var lastDimError: String? = null
+    private var lastDimErrorAtMs = 0L
+    private var lastProbeSummary: String? = null
 
     override fun update(guidance: ClusterTurnGuidance?) {
         if (released) return
-        if (!announced) { announced = true; WheelKeyLog.note("Ecarx HUD: guidance wired (guidance=${guidance != null})") }
-        handler.post { lastGuidance = guidance; render(guidance) }
-    }
-
-    // The iPhone sends the route's time left only now and then: re-send the last guidance on a timer so the
-    // time left (counted from the arrival time) keeps going down on the cluster and the HUD.
-    private var lastGuidance: ClusterTurnGuidance? = null
-    private val refresh = object : Runnable {
-        override fun run() {
-            if (released) return
-            lastGuidance?.let { render(it) }
-            handler.postDelayed(this, REFRESH_MS)
+        if (!announced) {
+            announced = true
+            log("Ecarx HUD: guidance wired (guidance=${guidance != null})")
         }
-    }
-    init { handler.postDelayed(refresh, REFRESH_MS) }
-
-    /** Route time left in seconds: from the iPhone's arrival time when it sent one, else its last time left. */
-    private fun remainingSeconds(g: ClusterTurnGuidance): Long {
-        val arrival = g.arrivalEpochSeconds
-        if (arrival != null && arrival > 0) return (arrival - System.currentTimeMillis() / 1000L).coerceAtLeast(0)
-        return g.remainingSeconds?.coerceAtLeast(0) ?: 0L
+        runOnWorker { render(guidance) }
     }
 
     override fun release() {
-        handler.post {
-            released = true
+        released = true
+        runOnWorker {
+            val n = navi
+            if (connected && tbtStarted && n != null) {
+                safe("tbtStop") { n.notifyTbtStopped() }
+            }
+            tbtStarted = false
+            guidanceActive = false
+            lastTurnId = Int.MIN_VALUE
+            lastGuidance = null
             safe("guidanceStop") { guidanceStatus.setActive(false) }
-            safe("tbtStop") { if (connected) mTbtStop?.invoke(navi) }
             safe("guidanceRelease") { guidanceStatus.release() }
-            safe("disconnect") { dim?.let { it.javaClass.getMethod("disconnect").invoke(it) } }
-            dim = null; navi = null; connected = false
+            safe("disconnect") { dim?.let { dimGateway.disconnectDim(it) } }
+            dim = null
+            navi = null
+            connected = false
+            connecting = false
+            publishDiag()
         }
-        thread.quitSafely()
+        if (quitWorker != null) quitWorker.invoke() else thread?.quitSafely()
     }
 
     private fun render(guidance: ClusterTurnGuidance?) {
-        ensureConnecting()
-        val n = navi ?: return
+        if (released) return
+        if (!diagDumped) {
+            diagDumped = true
+            lastProbeSummary = runCatching { dumpDiagnostics() }.getOrNull()
+        }
         if (guidance == null) {
-            if (tbtStarted) {
-                safe("tbtStop") { mTbtStop?.invoke(n) }; tbtStarted = false; lastTurnId = Int.MIN_VALUE
-                guidanceStatus.setActive(false)
-                WheelKeyLog.note("Ecarx HUD: tbt stopped (no guidance)")
+            lastGuidance = null
+            val n = navi
+            if (tbtStarted && n != null) {
+                safe("tbtStop") { n.notifyTbtStopped() }
+                tbtStarted = false
+                lastTurnId = Int.MIN_VALUE
+                log("Ecarx HUD: tbt stopped (no guidance)")
             }
+            if (guidanceActive) {
+                guidanceActive = false
+                guidanceStatus.setActive(false)
+            }
+            publishDiag()
             return
         }
+
+        lastGuidance = guidance
+        // ICarFunction channel runs independently of DIM navi readiness.
+        guidanceActive = true
+        guidanceStatus.setActive(true)
+        guidanceStatus.updateTurn(ZeekrEcarxTurnId.tla(guidance), guidance.distanceMeters, guidance.road)
+
+        // DIM channel (independent from ICarFunction).
+        ensureConnecting()
+        renderDim(guidance)
+        publishDiag()
+    }
+
+    private fun renderDim(guidance: ClusterTurnGuidance) {
+        val n = navi ?: return
         if (!tbtStarted) {
-            safe("tbtStart") { mTbtStart?.invoke(n) }; tbtStarted = true
-            guidanceStartMs = android.os.SystemClock.uptimeMillis()
+            if (safe("tbtStart") { n.notifyTbtStarted() }) {
+                tbtStarted = true
+            }
         }
         val turnId = ZeekrEcarxTurnId.of(guidance)
-        val remainSeconds = remainingSeconds(guidance)
-        val remainMeters = guidance.remainingMeters?.coerceAtLeast(0) ?: 0L
-        val info = buildInfo(turnId, guidance.distanceMeters.toLong(), guidance.road, remainSeconds, remainMeters)
-        safe("navInfo") { mUpdateNavInfo?.invoke(n, info) }
-        if (remainSeconds > 0) safe("etaInfo") {
-            val arriveMs = System.currentTimeMillis() + remainSeconds * 1000L
-            mUpdateEtaInfo?.invoke(n, etaInfo(remainSeconds, arriveMs, remainMeters))
-        }
-        noteManeuver(guidance, turnId)
-        // Windshield HUD: push the turn arrow + distance over ICarFunction (separate from the DIM).
-        guidanceStatus.updateTurn(ZeekrEcarxTurnId.tla(guidance), guidance.distanceMeters, guidance.road,
-            remainSeconds, remainMeters)
-        // Announce guidance (ICarFunction guidance status, the HUD/ZID "navigation running" gate) only after the
-        // first arrow and time left have gone out, and once the iPhone has sent the time left (or after
-        // ANNOUNCE_WAIT_MS): the HUD takes the finish time when navigation starts on it, so announcing first
-        // left it without one until the HUD was switched off and on.
-        if (!guidanceStatus.active && (remainSeconds > 0 ||
-                android.os.SystemClock.uptimeMillis() - guidanceStartMs >= ANNOUNCE_WAIT_MS)) {
-            guidanceStatus.setActive(true)
-        }
-        // Heartbeat log: on maneuver change or every ~3s, so the report shows whether guidance
-        // actually keeps flowing (dist changing) or stalls, plus the raw icon vs mapped turnId.
-        val now = android.os.SystemClock.uptimeMillis()
-        if (turnId != lastTurnId || now - lastLogMs > 3000L) {
-            lastTurnId = turnId; lastLogMs = now
-            WheelKeyLog.note("Ecarx HUD: push icon=${guidance.icon} turnId=$turnId dist=${guidance.distanceMeters} road=${guidance.road} " +
-                "remain=${remainSeconds}s/${remainMeters}m arrival=${guidance.arrivalEpochSeconds} phoneRemain=${guidance.remainingSeconds}")
-        }
-    }
-
-    private var lastManeuverKey: String? = null
-
-    /** On every new maneuver: what the iPhone sent and what went to the car, into the session log. */
-    private fun noteManeuver(g: ClusterTurnGuidance, turnId: Int) {
-        val key = "${g.appleType}|${g.icon}|${g.roundaboutExit}|${g.raw}"
-        if (key == lastManeuverKey) return
-        lastManeuverKey = key
-        WheelKeyLog.note("Ecarx HUD: maneuver apple=${g.appleType} icon=${g.icon} exit=${g.roundaboutExit} " +
-            "turnId=$turnId tla=${ZeekrEcarxTurnId.tla(g)} dist=${g.distanceMeters} raw={${g.raw}}")
-    }
-
-    private fun etaInfo(remainSeconds: Long, arriveMs: Long, remainMeters: Long): Any {
-        val cls = etaInfoCls!!
-        return Proxy.newProxyInstance(cls.classLoader, arrayOf(cls)) { proxy, method, args ->
-            when (method.name) {
-                "getRemainTime" -> remainSeconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                "getArriveTime" -> arriveMs
-                "getRemainDist" -> remainMeters.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                "hashCode" -> System.identityHashCode(proxy)
-                "equals" -> proxy === args?.getOrNull(0)
-                "toString" -> "ZeekrEtaInfo(remain=$remainSeconds arrive=$arriveMs dist=$remainMeters)"
-                else -> defaultFor(method.returnType)
-            }
+        safe("navInfo") { n.updateNavigationInfo(turnId, guidance.distanceMeters.toLong(), guidance.road) }
+        val now = nowMs()
+        if (turnId != lastTurnId || now - lastLogMs > HEARTBEAT_MS) {
+            lastTurnId = turnId
+            lastLogMs = now
+            log("Ecarx HUD: push icon=${guidance.icon} turnId=$turnId dist=${guidance.distanceMeters} road=${guidance.road}")
         }
     }
 
     private fun ensureConnecting() {
         if (connected || released) return
-        if (!connecting) {
+        val now = nowMs()
+        if (!connecting && dim == null && now >= nextConnectAttemptAt) {
             connecting = true
-            runCatching {
-                val dimCls = Class.forName("com.ecarx.xui.adaptapi.diminteraction.DimInteraction")
-                val instance = dimCls.getMethod("create", Context::class.java)
-                    .invoke(null, context.applicationContext) ?: return@runCatching
-                dim = instance
-                // Register a connect watcher as a fallback, then attempt the handle immediately
-                // (the stock base map obtains it right after create(), without waiting).
-                runCatching {
-                    val watcherCls = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable\$IConnectWatcher")
-                    val watcher = Proxy.newProxyInstance(watcherCls.classLoader, arrayOf(watcherCls)) { proxy, method, args ->
-                        when (method.name) {
-                            "onConnected" -> { handler.post { bindNavi() }; null }
-                            "onDisConnected" -> { connected = false; null }
-                            "toString" -> "ZeekrEcarxConnectWatcher"
-                            "hashCode" -> System.identityHashCode(proxy)
-                            "equals" -> proxy === args?.getOrNull(0)
-                            else -> null
+            nextConnectAttemptAt = now + CONNECT_COOLDOWN_MS
+            var connectedSynchronously = false
+            try {
+                val instance = dimGateway.createDim(
+                    onConnected = {
+                        if (dim == null) {
+                            connectedSynchronously = true
+                        } else {
+                            runOnWorker {
+                                if (released) return@runOnWorker
+                                bindNavi(force = true)
+                                val pending = lastGuidance
+                                if (connected && pending != null) renderDim(pending)
+                                publishDiag()
+                            }
                         }
+                    },
+                    onDisconnected = {
+                        runOnWorker {
+                            if (released) return@runOnWorker
+                            connected = false
+                            navi = null
+                            tbtStarted = false
+                            lastTurnId = Int.MIN_VALUE
+                            connecting = false
+                            nextBindAttemptAt = 0L
+                            publishDiag()
+                        }
+                    },
+                )
+                if (instance == null) {
+                    connecting = false
+                    logDimFailure("DimInteraction.create_null")
+                } else {
+                    dim = instance
+                    if (connectedSynchronously) {
+                        bindNavi(force = true)
                     }
-                    dimCls.getMethod("registerConnectWatcher", watcherCls).invoke(instance, watcher)
-                    dimCls.getMethod("connect").invoke(instance)
                 }
-            }.onFailure {
-                Log.w(TAG, "ECARX connect failed: ${it.message}")
-                WheelKeyLog.note("Ecarx HUD: connect failed ${it.javaClass.simpleName}")
+            } catch (t: Throwable) {
                 connecting = false
+                dim = null
+                logDimFailure(describeEcarxFailure(t))
             }
         }
-        if (navi == null) bindNavi()
+        if (navi == null && dim != null) bindNavi(force = false)
     }
 
-    private fun bindNavi() {
-        if (connected || dim == null) return
+    private fun bindNavi(force: Boolean) {
+        if (connected || released) return
         val instance = dim ?: return
-        runCatching {
-            val n = instance.javaClass.getMethod("getNaviInteraction").invoke(instance) ?: return
-            val naviCls = Class.forName("com.ecarx.xui.adaptapi.diminteraction.INaviInteraction")
-            naviInfoCls = Class.forName("com.ecarx.xui.adaptapi.diminteraction.INaviInteraction\$INavigationInfo")
-            mUpdateNavInfo = naviCls.getMethod("updateNavigationInfo", naviInfoCls)
-            // The finish time on the HUD/cluster: the stock navigation sends it separately (updateETAInfo with
-            // arriveTime in epoch ms, NaviControllerProxy); without it the HUD showed 2:00 (time 0) at best.
-            runCatching {
-                etaInfoCls = Class.forName("com.ecarx.xui.adaptapi.diminteraction.INaviInteraction\$IEtaInfo")
-                mUpdateEtaInfo = naviCls.getMethod("updateETAInfo", etaInfoCls)
-            }.onFailure { WheelKeyLog.note("Ecarx HUD: no updateETAInfo (${it.javaClass.simpleName})") }
-            mTbtStart = naviCls.getMethod("notifyTurnByTurnStarted")
-            mTbtStop = naviCls.getMethod("notifyTurnByTurnStopped")
-            navi = n
+        val now = nowMs()
+        if (!force && now < nextBindAttemptAt) return
+        nextBindAttemptAt = now + BIND_COOLDOWN_MS
+        try {
+            val handle = dimGateway.getNaviInteraction(instance)
+            if (handle == null) {
+                logDimFailure("getNaviInteraction_null")
+                return
+            }
+            navi = handle
             connected = true
-        }.onFailure {
-            Log.w(TAG, "ECARX navi init failed: ${it.message}")
-            WheelKeyLog.note("Ecarx HUD: navi init failed ${it.javaClass.simpleName}")
-        }
-        if (connected) {
+            connecting = false
+            lastDimError = null
             Log.i(TAG, "ECARX HUD connected, navi ready")
-            WheelKeyLog.note("Ecarx HUD: connected, navi ready")
+            log("Ecarx HUD: connected, navi ready")
+        } catch (t: Throwable) {
+            logDimFailure(describeEcarxFailure(t))
         }
     }
 
-    /** INavigationInfo via reflection Proxy: the vendor impl reads it through getters only. */
-    // getETA / getDistanceToDestination: the route's remaining seconds and meters, as the stock navigation
-    // fills them (NaviInfoToDim.mETA = routeRemain.time, mDistanceToDest = routeRemain.dist).
-    private fun buildInfo(turnId: Int, distMeters: Long, road: String, remainSeconds: Long, remainMeters: Long): Any {
-        val cls = naviInfoCls!!
-        return Proxy.newProxyInstance(cls.classLoader, arrayOf(cls)) { proxy, method, args ->
-            if (method.declaringClass == Any::class.java) {
-                return@newProxyInstance when (method.name) {
-                    "hashCode" -> System.identityHashCode(proxy)
-                    "equals" -> proxy === args?.getOrNull(0)
-                    "toString" -> "ZeekrNavInfo(turnId=$turnId)"
-                    else -> null
-                }
-            }
-            when (method.name) {
-                "getNavigationTurnId" -> turnId
-                "getNavigationTurnSVG" -> ""
-                "getNextGuidancePointName" -> road
-                "getDistanceToNextGuidancePoint" -> distMeters
-                "getNavigationStatus" -> 0          // stock leaves naviStatus at 0
-                "getETA" -> remainSeconds
-                "getDistanceToDestination" -> remainMeters
-                // No second turn: the stock NaviInfoToDim.reset() value (its second turn is a raw AMap id, -1 = none);
-                // the default 0 would be a real (if blank) maneuver id.
-                "getSecondTurnId" -> -1
-                else -> defaultFor(method.returnType)
-            }
+    private fun logDimFailure(desc: String) {
+        val now = nowMs()
+        if (desc != lastDimError || now - lastDimErrorAtMs >= ERROR_THROTTLE_MS) {
+            lastDimError = desc
+            lastDimErrorAtMs = now
+            Log.w(TAG, "ECARX DIM error: $desc")
+            log("Ecarx HUD: DIM failed ($desc)")
+        } else {
+            lastDimError = desc
         }
     }
 
-    private fun defaultFor(t: Class<*>): Any? = when {
-        t == java.lang.Boolean.TYPE -> false
-        t == java.lang.Integer.TYPE || t == java.lang.Short.TYPE ||
-            t == java.lang.Byte.TYPE || t == Character.TYPE -> 0
-        t == java.lang.Long.TYPE -> 0L
-        t == java.lang.Float.TYPE -> 0f
-        t == java.lang.Double.TYPE -> 0.0
-        t == String::class.java -> ""
-        t == Bundle::class.java -> Bundle()
-        t.isArray -> RArray.newInstance(t.componentType, 0)
-        else -> null
-    }
+    private inline fun safe(what: String, block: () -> Unit): Boolean =
+        try {
+            block()
+            true
+        } catch (t: Throwable) {
+            val desc = describeEcarxFailure(t)
+            Log.w(TAG, "$what failed: $desc")
+            logDimFailure("$what:$desc")
+            false
+        }
 
-    private inline fun safe(what: String, block: () -> Unit) {
-        runCatching { block() }.onFailure { Log.w(TAG, "$what failed: ${it.message}") }
+    private fun publishDiag() {
+        val dimState = when {
+            connected -> "conn"
+            connecting -> "conng"
+            dim != null -> "wait"
+            lastDimError != null -> "fail"
+            else -> "idle"
+        }
+        val carErr = guidanceStatus.lastError
+        val combinedErr = when {
+            carErr != null && lastDimError != null -> "car:$carErr | dim:$lastDimError"
+            carErr != null -> carErr
+            else -> lastDimError
+        }
+        diagSink.updateEcarxState(
+            carOk = guidanceStatus.hasCar,
+            fnOk = guidanceStatus.hasCarFunction,
+            dimCreated = dim != null,
+            dimState = dimState,
+            naviBound = navi != null,
+            tbtStarted = tbtStarted,
+            guidanceActive = guidanceStatus.isActiveSent,
+            func1Supported = guidanceStatus.func1Supported,
+            func2Supported = guidanceStatus.func2Supported,
+            lastError = combinedErr,
+            probeSummary = lastProbeSummary,
+        )
     }
 
     private companion object {
         private const val TAG = "Zeekr-EcarxHUD"
-        private const val REFRESH_MS = 10_000L
-        private const val ANNOUNCE_WAIT_MS = 3_000L
+        private const val CONNECT_COOLDOWN_MS = 5_000L
+        private const val BIND_COOLDOWN_MS = 3_000L
+        private const val HEARTBEAT_MS = 3_000L
+        private const val ERROR_THROTTLE_MS = 30_000L
     }
 }

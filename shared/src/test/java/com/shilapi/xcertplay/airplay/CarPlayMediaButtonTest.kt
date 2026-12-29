@@ -12,6 +12,16 @@ class CarPlayMediaButtonTest {
     fun steeringWheelKeysMapToCarPlayMediaPresses() {
         assertEquals(CarPlayMediaButton.NEXT, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_MEDIA_NEXT))
         assertEquals(CarPlayMediaButton.PREVIOUS, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_MEDIA_PREVIOUS))
+        // Geely/Lynk/Zeekr vendor wheel key codes can arrive as ordinary KeyEvents.
+        assertEquals(CarPlayMediaButton.NEXT, CarPlayMediaButton.forKeyCode(CarPlayMediaButton.KEYCODE_GEELY_R_MEDIA_NEXT))
+        assertEquals(CarPlayMediaButton.PREVIOUS, CarPlayMediaButton.forKeyCode(CarPlayMediaButton.KEYCODE_GEELY_R_MEDIA_PREVIOUS))
+        assertEquals(CarPlayMediaButton.PLAY_PAUSE, CarPlayMediaButton.forKeyCode(CarPlayMediaButton.KEYCODE_GEELY_R_MEDIA_PLAY_PAUSE))
+        assertEquals(CarPlayMediaButton.NEXT, CarPlayMediaButton.forCarPlayWindow(
+            CarPlayMediaButton.KEYCODE_GEELY_R_MEDIA_NEXT, sessionActive = true, inCall = false))
+        assertEquals(CarPlayMediaButton.PREVIOUS, CarPlayMediaButton.forCarPlayWindow(
+            CarPlayMediaButton.KEYCODE_GEELY_R_MEDIA_PREVIOUS, sessionActive = true, inCall = false))
+        assertNull(CarPlayMediaButton.forCarPlayWindow(
+            CarPlayMediaButton.KEYCODE_GEELY_R_MEDIA_NEXT, sessionActive = false, inCall = false))
         // BYD rewrites its play/pause key into PLAY or PAUSE from the session state; both toggle.
         assertEquals(CarPlayMediaButton.PLAY_PAUSE, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_MEDIA_PLAY))
         assertEquals(CarPlayMediaButton.PLAY_PAUSE, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_MEDIA_PAUSE))

@@ -1,0 +1,16 @@
+<resources>
+    <string name="settings_zeekr_rearview">Gương chiếu hậu kỹ thuật số (thử nghiệm)</string>
+    <string name="rearview_camera">Chọn camera</string>
+    <string name="rearview_display">Chọn màn hình phụ</string>
+    <string name="rearview_stop">Dừng xem trước</string>
+    <string name="rearview_unavailable">Không thể xem trước. Hãy kiểm tra quyền camera và các màn hình phụ đã kết nối.</string>
+    <string name="rearview_enable_hint">Hiển thị camera đã chọn trên màn hình phụ đã chọn.</string>
+    <string name="rearview_crop">Cắt khung hình</string>
+    <string name="rearview_flip">Lật ngang hình ảnh</string>
+    <string name="rearview_flip_hint">Lật hình ảnh như gương chiếu hậu truyền thống.</string>
+    <string name="rearview_note">Ghi chú thiết bị</string>
+    <string name="rearview_refresh">Làm mới camera và màn hình</string>
+    <string name="rearview_camera_back">Camera sau</string>
+    <string name="rearview_camera_front">Camera trước</string>
+    <string name="rearview_camera_external">Camera ngoài</string>
+</resources>

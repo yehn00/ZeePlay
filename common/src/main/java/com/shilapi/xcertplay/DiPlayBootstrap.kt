@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay
 
 import android.content.Context
+import android.util.Log
 import com.shilapi.xcertplay.airplay.AirPlayIdentity
 import com.shilapi.xcertplay.mfi.LocalMfiAuthenticationClient
 import com.shilapi.xcertplay.orchestration.MfiTarget
@@ -9,37 +10,70 @@ import java.security.MessageDigest
 
 /** Installs the private beta's experimental identity. It has no remote fallback. */
 internal object DiPlayBootstrap {
+    private const val TAG = "DiPlaySetup"
+    private val FILES = listOf("identity.pk8", "certificate.p7b")
     @Volatile private var ready = false
 
     @Synchronized fun ensure(context: Context, mfiTarget: MfiTarget) {
         if (mfiTarget != MfiTarget.LOCAL) return
         if (ready) return
         val target = File(context.noBackupFilesDir, LocalMfiAuthenticationClient.DIRECTORY)
-        if (!target.exists()) {
-            val staging = File(context.noBackupFilesDir, "offline-mfi-staging")
-            staging.deleteRecursively()
-            check(staging.mkdirs()) { "Could not prepare local authentication" }
-            staging.setReadable(false, false); staging.setReadable(true, true)
-            staging.setExecutable(false, false); staging.setExecutable(true, true)
-            try {
-                for (name in listOf("identity.pk8", "certificate.p7b")) {
-                    val file = File(staging, name)
-                    context.assets.open("offline-mfi/$name").use { input ->
-                        file.outputStream().use { output -> input.copyTo(output) }
-                    }
-                    file.setReadable(false, false); file.setReadable(true, true)
-                    file.setWritable(false, false); file.setWritable(true, true)
-                }
-                LocalMfiAuthenticationClient.load(staging)
-                check(staging.renameTo(target)) { "Could not install local authentication" }
-            } finally {
-                staging.deleteRecursively()
-            }
+        val bundled = bundledIdentity(context)
+        val existingUsable = runCatching { LocalMfiAuthenticationClient.load(target) }.isSuccess
+        // A stale directory left by an older or partially written build may parse while
+        // carrying a different identity; compare with this APK's assets and rebuild.
+        val existingMatches = bundled == null || FILES.all { name ->
+            val file = File(target, name)
+            file.isFile && runCatching { file.readBytes().contentEquals(bundled.getValue(name)) }.getOrDefault(false)
         }
+        if (existingUsable && existingMatches) {
+            LocalMfiAuthenticationClient.load(target)
+            AirPlayPersistence.saveDebugLogsEnabled(context, false)
+            ready = true
+            return
+        }
+        if (bundled == null) {
+            throw IllegalStateException("Bundled local authentication assets are missing")
+        }
+        if (target.exists()) {
+            Log.w(TAG, "Replacing local authentication directory (usable=$existingUsable matches=$existingMatches)")
+        }
+        install(context, target, bundled)
         LocalMfiAuthenticationClient.load(target)
         AirPlayPersistence.saveDebugLogsEnabled(context, false)
         ready = true
     }
+
+    private fun install(context: Context, target: File, bundled: Map<String, ByteArray>) {
+        val staging = File(context.noBackupFilesDir, "offline-mfi-staging")
+        staging.deleteRecursively()
+        check(staging.mkdirs()) { "Could not prepare local authentication" }
+        staging.setReadable(false, false); staging.setReadable(true, true)
+        staging.setExecutable(false, false); staging.setExecutable(true, true)
+        try {
+            for (name in FILES) {
+                val file = File(staging, name)
+                file.writeBytes(bundled.getValue(name))
+                file.setReadable(false, false); file.setReadable(true, true)
+                file.setWritable(false, false); file.setWritable(true, true)
+            }
+            LocalMfiAuthenticationClient.load(staging)
+            if (target.exists() && !target.deleteRecursively()) {
+                error("Could not replace local authentication")
+            }
+            check(staging.renameTo(target)) { "Could not install local authentication" }
+        } finally {
+            if (staging.exists()) staging.deleteRecursively()
+        }
+    }
+
+    private fun bundledIdentity(context: Context): Map<String, ByteArray>? = runCatching {
+        FILES.associateWith { name ->
+            context.assets.open("offline-mfi/$name").use { it.readBytes() }
+        }.also { files ->
+            check(files.values.all { it.isNotEmpty() }) { "Local identity asset is empty" }
+        }
+    }.getOrNull()
 
     fun deviceId(identity: AirPlayIdentity): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(identity.publicKey).take(6).toByteArray()
@@ -83,10 +117,5 @@ internal object DiPlayPreferences {
     fun connectOnPhoneBluetooth(context: Context) = prefs(context).getBoolean("connect_on_phone_bluetooth", false)
     fun saveConnectOnPhoneBluetooth(context: Context, value: Boolean) {
         prefs(context).edit().putBoolean("connect_on_phone_bluetooth", value).apply()
-    }
-    /** Ask which iPhone to connect when several are paired. Off by default. */
-    fun askWhichIphone(context: Context) = prefs(context).getBoolean("ask_which_iphone", false)
-    fun saveAskWhichIphone(context: Context, value: Boolean) {
-        prefs(context).edit().putBoolean("ask_which_iphone", value).apply()
     }
 }

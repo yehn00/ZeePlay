@@ -60,6 +60,29 @@ class BluetoothRadioCheckTest {
         assertTrue(BluetoothRadioCheck.RADIO_OFF.contains(BluetoothRadioCheck.RADIO_OFF_MARK))
     }
 
+    @Test fun stateOnCountsAsEnabledEvenWhenIsEnabledLags() {
+        assertTrue(BluetoothRadioCheck.isOn(
+            adapterPresent = true,
+            state = android.bluetooth.BluetoothAdapter.STATE_ON,
+            enabled = false,
+        ))
+        assertTrue(BluetoothRadioCheck.isOn(
+            adapterPresent = true,
+            state = android.bluetooth.BluetoothAdapter.STATE_TURNING_ON,
+            enabled = true,
+        ))
+        assertFalse(BluetoothRadioCheck.isOn(
+            adapterPresent = true,
+            state = android.bluetooth.BluetoothAdapter.STATE_OFF,
+            enabled = false,
+        ))
+        assertFalse(BluetoothRadioCheck.isOn(
+            adapterPresent = false,
+            state = android.bluetooth.BluetoothAdapter.STATE_ON,
+            enabled = true,
+        ))
+    }
+
     @Test fun blockerForStateHandlesAllAdapterStatesAndPauseSemantics() {
         // Bluetooth off -> RADIO_OFF
         assertEquals(

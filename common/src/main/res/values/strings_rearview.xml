@@ -1,0 +1,16 @@
+<resources>
+    <string name="settings_zeekr_rearview">Digital rearview mirror (experimental)</string>
+    <string name="rearview_camera">Choose camera</string>
+    <string name="rearview_display">Choose secondary display</string>
+    <string name="rearview_stop">Stop preview</string>
+    <string name="rearview_unavailable">Preview unavailable. Check camera permission and connected secondary displays.</string>
+    <string name="rearview_enable_hint">Show the selected camera on the selected secondary display.</string>
+    <string name="rearview_crop">Image crop</string>
+    <string name="rearview_flip">Horizontal mirror flip</string>
+    <string name="rearview_flip_hint">Flip the picture like a traditional rearview mirror.</string>
+    <string name="rearview_note">Device note</string>
+    <string name="rearview_refresh">Refresh cameras and displays</string>
+    <string name="rearview_camera_back">Rear camera</string>
+    <string name="rearview_camera_front">Front camera</string>
+    <string name="rearview_camera_external">External camera</string>
+</resources>

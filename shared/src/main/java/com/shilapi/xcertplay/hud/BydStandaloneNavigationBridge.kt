@@ -47,11 +47,9 @@ internal object BydStandaloneNavigationBridge {
     private fun tick() = synchronized(lock) {
         if (BydStandaloneHudOutput.syntheticHold) return@synchronized
         try {
-            // Turned off where the receiver is opt-in: clear it now, the usual outputs return with the next session.
-            val allowed = context?.takeIf(BydOutputSettings::standaloneHudAllowed)
-            val frame = if (allowed?.let(BydOutputSettings::enabled) == true)
+            val frame = if (context?.let(BydOutputSettings::enabled) == true)
                 route.currentApple()?.let(BydClusterFrame::from) else null
-            val line = allowed?.takeIf(BydOutputSettings::hudSong)
+            val line = context?.takeIf(BydOutputSettings::hudSong)
                 ?.let { BydClusterSong.current() }?.takeIf { it.playing }?.line
             // Directions own the shared row. Text-only mode clears previous maneuver records first.
             val showing: String? = when {

@@ -1,13 +1,53 @@
 package com.shilapi.xcertplay.orchestration
 
 import com.shilapi.xcertplay.network.WirelessStartupPolicy
+import com.shilapi.xcertplay.network.WirelessStartupException
+import com.shilapi.xcertplay.network.WirelessStartupFailure
 import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WirelessHandoffTest {
+    @Test
+    fun anUnusableBluetoothStackIsNotRetried() {
+        var attempts = 0
+        assertThrows(WirelessStartupException::class.java) {
+            retryWirelessRfcomm(cancelled = { false }, pause = { error("Unexpected retry") }, onRetry = {}) {
+                attempts++
+                throw WirelessStartupException(WirelessStartupFailure.BLUETOOTH_UNUSABLE, "No socket manager")
+            }
+        }
+        assertEquals(1, attempts)
+    }
+
+    @Test
+    fun transientRfcommFailuresKeepRetryingInPlaceWithCappedBackoff() {
+        val delays = mutableListOf<Long>()
+        var attempts = 0
+        val result = retryWirelessRfcomm(cancelled = { false }, pause = { delays.add(it) }, onRetry = {}) {
+            if (++attempts < 8) throw IOException("transient Bluetooth failure")
+            "connected"
+        }
+        assertEquals("connected", result)
+        assertEquals(listOf(750L, 1_250L, 1_750L, 2_250L, 2_750L, 3_000L, 3_000L), delays)
+    }
+
+    @Test
+    fun aCancelledRfcommRetryDoesNotOpenAnotherSocket() {
+        var cancelled = false
+        var attempts = 0
+        assertThrows(InterruptedException::class.java) {
+            retryWirelessRfcomm(cancelled = { cancelled }, pause = { cancelled = true }, onRetry = {}) {
+                attempts++
+                throw IOException("Bluetooth connect failed")
+            }
+        }
+        assertEquals(1, attempts)
+    }
+
     @Test
     fun activeTunnelKeepsHandoffAliveAfterBluetoothBootstrapCloses() {
         assertTrue(

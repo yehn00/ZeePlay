@@ -50,11 +50,12 @@ class AudioFocusSettingsTest {
         assertTrue(mute.isChecked)
     }
 
-    @Test fun navigationPromptFocusIsOffByDefaultAndCanBeEnabledWithGlobalFocusOff() {
+    @Test fun navigationPromptFocusDefaultsOnForZeekrAndCanBeToggled() {
         val activity = Robolectric.buildActivity(DiPlayActivity::class.java).get()
         activity.setTheme(android.R.style.Theme_Material_NoActionBar)
         activity.getSharedPreferences("xcertplay_airplay", 0).edit().clear().commit()
-        assertFalse(AirPlayPersistence.loadNavigationPromptAudioFocus(activity))
+        val defaultsOn = com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR
+        assertEquals(defaultsOn, AirPlayPersistence.loadNavigationPromptAudioFocus(activity))
         val page = LinearLayout(activity)
         DiPlayActivity::class.java.getDeclaredMethod("audioFocusControls", LinearLayout::class.java)
             .apply { isAccessible = true }.invoke(activity, page)
@@ -67,19 +68,19 @@ class AudioFocusSettingsTest {
         val mute = switches.single { it.contentDescription == activity.getString(R.string.audio_focus_auto_yield) }
         assertNotSame(mute.parent.parent, prompts.parent.parent)
         assertEquals(View.VISIBLE, (prompts.parent.parent as View).visibility)
-        assertFalse(prompts.isChecked)
+        assertEquals(defaultsOn, prompts.isChecked)
         assertTrue(prompts.isEnabled)
         assertEquals(View.VISIBLE, (prompts.parent as View).visibility)
         assertTrue((prompts.parent as View).performClick())
-        assertTrue(prompts.isChecked)
+        assertEquals(!defaultsOn, prompts.isChecked)
         assertFalse(AirPlayPersistence.loadAudioFocusEnabled(activity))
-        assertTrue(AirPlayPersistence.loadNavigationPromptAudioFocus(activity))
+        assertEquals(!defaultsOn, AirPlayPersistence.loadNavigationPromptAudioFocus(activity))
         focus.isChecked = true
         focus.isChecked = false
         assertEquals(View.VISIBLE, (prompts.parent.parent as View).visibility)
-        assertTrue(AirPlayPersistence.loadNavigationPromptAudioFocus(activity))
-        prompts.isChecked = false
-        assertFalse(AirPlayPersistence.loadNavigationPromptAudioFocus(activity))
+        assertEquals(!defaultsOn, AirPlayPersistence.loadNavigationPromptAudioFocus(activity))
+        prompts.isChecked = defaultsOn
+        assertEquals(defaultsOn, AirPlayPersistence.loadNavigationPromptAudioFocus(activity))
     }
 
     private fun views(view: View): Sequence<View> = sequence {

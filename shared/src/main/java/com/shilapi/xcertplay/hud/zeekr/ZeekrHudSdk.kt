@@ -37,30 +37,29 @@ class ZeekrHudSdk(
 
     fun refresh() {
         if (vehicleType.isEmpty()) runCatching {
-            val cls = Class.forName("com.ecarx.xui.adaptapi.device.Device")
-            val device = cls.getMethod("create", Context::class.java).invoke(null, app)
-            vehicleType = (cls.getMethod("getVehicleType").invoke(device) as? String).orEmpty()
+            val device = EcarxReflect.createInstance("com.ecarx.xui.adaptapi.device.Device", app)
+            vehicleType = (EcarxReflect.invokeZeroArg(device ?: error("Device factory unavailable"), listOf("getVehicleType")) as? String).orEmpty()
         }
         if (car == null) runCatching {
-            car = Class.forName("com.ecarx.xui.adaptapi.car.Car").getMethod("create", Context::class.java).invoke(null, app)
+            car = EcarxReflect.createInstance("com.ecarx.xui.adaptapi.car.Car", app)
             val connectable = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable")
             if (connectable.isInstance(car)) connectable.getMethod("connect").invoke(car)
-            carFunction = Class.forName("com.ecarx.xui.adaptapi.car.ICar").getMethod("getICarFunction").invoke(car)
+            carFunction = EcarxReflect.invokeZeroArg(car ?: error("Car factory unavailable"), listOf("getICarFunction", "ICarFunction"))
         }
         if (dim == null) openDim()
         if (connected && navi == null) runCatching {
-            navi = Class.forName(DIM).getMethod("getNaviInteraction").invoke(dim)
+            navi = EcarxReflect.invokeZeroArg(dim ?: error("Dim unavailable"), listOf("getNaviInteraction", "NaviInteraction"))
         }
         logicalDisplayId = runCatching { displayApi.bind(); displayApi.displayId() }.getOrNull() ?: logicalDisplayId
         diagnostic("sdk", "vehicle=$vehicleType dim=${dim != null} connected=$connected display=$logicalDisplayId")
     }
 
     private fun openDim() = runCatching {
-        val cls = Class.forName(DIM)
-        val instance = cls.getMethod("create", Context::class.java).invoke(null, app)
+        val created = EcarxReflect.createDimWithResult(app)
+        val instance = created.instance ?: error("DimInteraction factory unavailable: ${created.reason}")
         dim = instance
         naviClass = Class.forName("com.ecarx.xui.adaptapi.diminteraction.INaviInteraction")
-        navi = cls.getMethod("getNaviInteraction").invoke(instance)
+        navi = EcarxReflect.invokeZeroArg(instance, listOf("getNaviInteraction", "NaviInteraction"))
         val connectable = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable")
         if (connectable.isInstance(instance)) {
             val watcherClass = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable\$IConnectWatcher")

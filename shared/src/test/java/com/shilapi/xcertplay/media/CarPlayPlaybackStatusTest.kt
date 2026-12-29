@@ -10,6 +10,20 @@ class CarPlayPlaybackStatusTest {
         Iap2Messages.buildRaw(CarPlayPlaybackStatus.NOW_PLAYING_UPDATE, block)
 
     @Test
+    fun aNewTrackDoesNotInheritThePreviousElapsedTime() {
+        val status = CarPlayPlaybackStatus()
+        status.acceptUpdate(update {
+            group(0) { string(1, "First") }
+            group(1) { u32(1, 120_000L) }
+        })
+        assertEquals(0L, status.acceptUpdate(update { group(0) { string(1, "Second") } })?.elapsedMillis)
+        assertEquals(12_000L, status.acceptUpdate(update {
+            group(0) { string(1, "Third") }
+            group(1) { u32(1, 12_000L) }
+        })?.elapsedMillis)
+    }
+
+    @Test
     fun reportsOnlyChangesOfThePlaybackStatus() {
         val status = CarPlayPlaybackStatus()
 

@@ -11,8 +11,8 @@ import java.net.URLConnection
 internal object UpdateClient {
     internal const val RELEASES_URL =
         "https://api.github.com/repos/shihabal3amri/DiPlay/releases?per_page=3"
-    private const val CONNECT_TIMEOUT_MILLIS = 10_000
-    private const val READ_TIMEOUT_MILLIS = 30_000
+    internal const val CONNECT_TIMEOUT_MILLIS = 10_000
+    internal const val READ_TIMEOUT_MILLIS = 30_000
     // Far above the release APKs (under 20 MB at v0.2.21). It stops a body that never ends.
     internal const val MAXIMUM_DOWNLOAD_BYTES = 64L * 1024 * 1024
     private const val MAXIMUM_TEXT_BYTES = 4 * 1024 * 1024
@@ -82,7 +82,7 @@ internal object UpdateClient {
         }
     }
 
-    private fun readUtf8Limited(url: String, stream: InputStream): String {
+    internal fun readUtf8Limited(url: String, stream: InputStream): String {
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(8 * 1024)
         var total = 0

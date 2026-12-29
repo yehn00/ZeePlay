@@ -3,6 +3,7 @@ package com.shilapi.xcertplay
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.shilapi.xcertplay.hud.zeekr.EcarxReflect
 import com.shilapi.xcertplay.transport.Iap2LocationProvider
 import com.shilapi.xcertplay.transport.VehicleGear
 import com.shilapi.xcertplay.transport.VehicleSpeedReading
@@ -152,9 +153,13 @@ internal object EcarxWheelSpeed : VehicleSpeedSource {
         if (lastAttemptAt != 0L && now - lastAttemptAt < RETRY_MILLIS) return null
         lastAttemptAt = now
         return runCatching {
-            val car = Class.forName(CAR).getMethod("create", Context::class.java).invoke(null, app)
+            val car = EcarxReflect.createInstance(CAR, app) ?: error("$CAR factory unavailable")
             // Through the public interface: the implementing class may not be accessible to reflection.
-            Class.forName(ICAR).getMethod("getSensorManager").invoke(car)!!
+            val manager = EcarxReflect.invokeZeroArg(car, listOf("getSensorManager", "SensorManager", "Sensor"))
+                ?: Class.forName(ICAR).methods.firstOrNull { m ->
+                    m.parameterCount == 0 && m.name.contains("Sensor", ignoreCase = true)
+                }?.invoke(car)
+            manager!!
         }.onSuccess {
             sensor = it
             lastSuccessAt = now

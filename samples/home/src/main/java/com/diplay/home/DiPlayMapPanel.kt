@@ -108,9 +108,7 @@ class DiPlayMapPanel(context: Context) : FrameLayout(context) {
 
     private fun openDiPlay() {
         val pkg = diPlayPackage ?: return
-        val launch = context.packageManager.getLaunchIntentForPackage(pkg) ?: return
-        // A refused start must not close the home screen.
-        runCatching { context.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        context.packageManager.getLaunchIntentForPackage(pkg)?.let { context.startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     }
 
     private fun requestMap() {

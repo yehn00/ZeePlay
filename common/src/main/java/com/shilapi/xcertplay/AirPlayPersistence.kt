@@ -6,6 +6,7 @@ import android.os.Build
 import com.shilapi.xcertplay.airplay.AirPlayDisplaySettings
 import com.shilapi.xcertplay.airplay.AirPlayPhysicalSizeBasis
 import com.shilapi.xcertplay.airplay.CarPlayDisplayScale
+import com.shilapi.xcertplay.airplay.CarPlayPixelBudget
 import com.shilapi.xcertplay.airplay.CarPlayClusterDisplay
 import com.shilapi.xcertplay.airplay.ClusterSpeedometerOverlay
 import com.shilapi.xcertplay.airplay.ClusterTurnCardOverlay
@@ -42,7 +43,6 @@ object AirPlayPersistence {
     private const val KEY_DISPLAY_SCALE_TENTHS = "display_scale_tenths"
     private const val KEY_UI_SCALE_PERCENT = "ui_scale_percent"
     private const val KEY_HEVC_ENABLED = "hevc_enabled"
-    private const val KEY_VIDEO_USE_IPHONE_NETWORK = "video_use_iphone_network"
     private const val KEY_HEVC_SOFTWARE_DECODER = "hevc_software_decoder"
     private const val KEY_ADVANCED_AUDIO_CHANNEL_MAPPING = "advanced_audio_channel_mapping"
     private const val KEY_AUDIO_FOCUS_ENABLED = "audio_focus_enabled"
@@ -59,7 +59,6 @@ object AirPlayPersistence {
     private const val KEY_WIFI_P2P_PREFERRED_CHANNEL = "wifi_p2p_preferred_channel"
     /** Read by CarPlayController in the shared module under the same name. */
     const val KEY_WIFI_DIRECT_SCAN_PAUSE = "wifi_direct_scan_pause"
-    private const val KEY_WIRELESS_OFFER_ALL_ADDRESSES = "wireless_offer_all_addresses"
     private const val KEY_MANUAL_HOTSPOT_SSID = "manual_hotspot_ssid"
     private const val KEY_MANUAL_HOTSPOT_PASSPHRASE = "manual_hotspot_passphrase"
     private const val KEY_MANUAL_HOTSPOT_BAND = "manual_hotspot_band"
@@ -77,17 +76,17 @@ object AirPlayPersistence {
     private const val KEY_CARPLAY_NIGHT_END = "carplay_night_end_minute"
     private const val KEY_AMBIENT_LUX_THRESHOLD = "ambient_lux_threshold"
     private const val KEY_FPS = "display_fps"
+    private const val KEY_LEGACY_DEFAULTS_MIGRATED = "legacy_defaults_migrated_v1"
     private const val KEY_MEDIA_BUFFER_MS = "media_buffer_ms" // wireless; was shared by both transports
     private const val KEY_WIRED_MEDIA_BUFFER_MS = "wired_media_buffer_ms"
     private const val KEY_MAIN_BUFFERED_AUDIO = "main_buffered_audio"
+    private const val KEY_SPATIAL_AUDIO = "spatial_audio"
     private const val KEY_SPEECH_WITHOUT_8_16_KHZ = "speech_without_8_16_khz"
     private const val KEY_CALL_AT_CALL_RATE = "call_at_call_rate"
     private const val KEY_WHEEL_LONG_PRESS_SEEK = "wheel_long_press_seek"
     private const val KEY_DECLARE_AUTOMATIC_APPEARANCE = "declare_automatic_appearance"
-    private const val KEY_DISPLAY_APPEARANCE_UPDATES = "display_appearance_updates"
-    private const val KEY_LIMIT_CONTROL_CONNECTIONS = "limit_control_connections"
+    private const val KEY_CARPLAY_ULTRA = "carplay_ultra"
     private const val KEY_CAR_BLUETOOTH_AUDIO = "car_bluetooth_audio"
-    private const val KEY_CAR_BLUETOOTH_MUSIC_FOCUS = "car_bluetooth_music_focus"
     /** Read by CarPlayController under the same name. */
     private const val KEY_CAR_MUSIC_LINK_DROP = "car_music_link_drop"
     private const val KEY_CALL_ECHO_CANCELLATION = "call_echo_cancellation"
@@ -96,13 +95,9 @@ object AirPlayPersistence {
     private const val KEY_CALL_MEDIA_OUTPUT = "call_media_output"
     private const val KEY_SMOOTH_VIDEO = "smooth_video"
     private const val KEY_MTK_DECODER_TUNING = "mtk_decoder_tuning"
-    private const val KEY_WEAK_DEVICE_MODE = "weak_device_mode"
-    private const val KEY_WEAK_DEVICE_PREV_DISPLAY_SCALE_PERCENT = "weak_device_prev_display_scale_percent"
-    private const val KEY_WEAK_DEVICE_PREV_DIRECT_VIDEO_OUTPUT = "weak_device_prev_direct_video_output"
-    private const val KEY_WEAK_DEVICE_PREV_WIRELESS_MUSIC_BUFFER_MILLIS = "weak_device_prev_wireless_music_buffer_millis"
     private const val KEY_DIRECT_VIDEO_OUTPUT = "direct_video_output"
+    private const val KEY_PIXEL_BUDGET_TIER = "pixel_budget_tier"
     private const val KEY_LOW_LATENCY_DECODER = "low_latency_decoder"
-    private const val KEY_VIDEO_LIFECYCLE_GUARD = "video_lifecycle_guard"
     private const val KEY_FPS_COUNTER = "fps_counter"
     private const val KEY_CLUSTER_MAP = "cluster_map_enabled"
 
@@ -150,7 +145,6 @@ object AirPlayPersistence {
     private const val KEY_BT_SUSPEND_DURING_CARPLAY = "bt_suspend_during_carplay"
     private const val KEY_HIDE_BYD_CALL_POPUP = "hide_byd_call_popup"
     private const val KEY_BT_SUSPEND_DELAY = "bt_suspend_delay_seconds"
-    private const val KEY_BLUETOOTH_AUTO_ON = "bluetooth_auto_on"
     private const val KEY_LOCATION_REPORTING_ENABLED = "location_reporting_enabled"
     private const val KEY_EXTERNAL_CONTROLLER = "external_controller"
     private const val KEY_USB_CHARGING_CURRENT = "usb_charging_current"
@@ -217,18 +211,20 @@ object AirPlayPersistence {
             .apply()
     }
 
-    // Zeekr: HEVC (efficient video) on by default; H.264 elsewhere for the widest head-unit compatibility.
-    fun loadHevcEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_HEVC_ENABLED, com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
+    fun loadHevcEnabled(context: Context): Boolean {
+        // Migration first: reading the old pinned value here would snapshot it, and the next
+        // save-all (persistMenuSettings) would write it back as an explicit choice.
+        migrateLegacyDefaults(context)
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // Untouched: HEVC on wireless (bandwidth), off wired (latency/heat). Manual choice wins.
+        return if (prefs.contains(KEY_HEVC_ENABLED)) prefs.getBoolean(KEY_HEVC_ENABLED, false)
+        else loadWirelessEnabled(context)
+    }
 
-    fun loadVideoUseIphoneNetwork(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_VIDEO_USE_IPHONE_NETWORK, false)
-
-    fun saveVideoUseIphoneNetwork(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_VIDEO_USE_IPHONE_NETWORK, enabled).apply()
+    /** Whether the driver ever chose HEVC explicitly; save-all must not pin the untouched default. */
+    fun isHevcTouched(context: Context): Boolean {
+        migrateLegacyDefaults(context)
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).contains(KEY_HEVC_ENABLED)
     }
 
     fun loadUiScalePercent(context: Context): Int = CarPlayUiScale.sanitize(
@@ -242,6 +238,7 @@ object AirPlayPersistence {
     }
 
     fun saveHevcEnabled(context: Context, enabled: Boolean) {
+        migrateLegacyDefaults(context)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_HEVC_ENABLED, enabled)
             .apply()
@@ -304,10 +301,14 @@ object AirPlayPersistence {
             .apply()
     }
 
-    /** Independent opt-in: each navigation prompt requests temporary duckable focus. */
+    /**
+     * Each navigation prompt requests temporary duckable focus. ZCarPlay requests this by default
+     * (GAIN_TRANSIENT_MAY_DUCK, navigation bus), so Zeekr defaults it on; other editions keep the
+     * original opt-in default.
+     */
     fun loadNavigationPromptAudioFocus(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_NAVIGATION_PROMPT_AUDIO_FOCUS, false)
+            .getBoolean(KEY_NAVIGATION_PROMPT_AUDIO_FOCUS, com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
 
     fun saveNavigationPromptAudioFocus(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -385,15 +386,6 @@ object AirPlayPersistence {
             .putInt(KEY_NAVIGATION_AUDIO_CHANNEL, channel)
             .apply()
         return true
-    }
-
-    fun loadVehicleMediaMutePauseEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean("vehicle_media_mute_pause_enabled", false)
-
-    fun saveVehicleMediaMutePauseEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean("vehicle_media_mute_pause_enabled", enabled).apply()
     }
 
     fun loadWirelessEnabled(context: Context): Boolean =
@@ -488,19 +480,6 @@ object AirPlayPersistence {
     fun saveWifiDirectScanPause(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_WIFI_DIRECT_SCAN_PAUSE, enabled).apply()
-    }
-
-    /**
-     * Wireless StartSession offers the iPhone every address DiPlay listens on, not one family per attempt.
-     * Off by default and experimental: how an iPhone chooses among several addresses is not confirmed on a
-     * car. Applies at reconnect.
-     */
-    fun loadWirelessOfferAllAddresses(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_WIRELESS_OFFER_ALL_ADDRESSES, false)
-
-    fun saveWirelessOfferAllAddresses(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_WIRELESS_OFFER_ALL_ADDRESSES, enabled).apply()
     }
 
     fun loadExistingWifiSsid(context: Context): String =
@@ -624,8 +603,9 @@ object AirPlayPersistence {
 
     fun loadBtSuspendDuringCarplay(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            // On by default on Zeekr: the car's A2DP sink otherwise pauses the iPhone during CarPlay.
-            .getBoolean(KEY_BT_SUSPEND_DURING_CARPLAY, com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
+            // Off by default on all editions (matching zkplay): turning car Bluetooth off disconnects
+            // Bluetooth accessories such as smart buttons and rotary knobs.
+            .getBoolean(KEY_BT_SUSPEND_DURING_CARPLAY, false)
 
     fun loadHideBydCallPopup(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -650,16 +630,6 @@ object AirPlayPersistence {
             .putInt(KEY_BT_SUSPEND_DELAY, if (seconds in listOf(5, 10, 15, 30)) seconds else 10).apply()
     }
 
-    /** Turn Android Bluetooth on when DiPlay opens or wireless CarPlay starts (#918); CarPlayController reads it too. */
-    fun loadBluetoothAutoOn(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_BLUETOOTH_AUTO_ON, false)
-
-    fun saveBluetoothAutoOn(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_BLUETOOTH_AUTO_ON, enabled).apply()
-    }
-
     /** Keys from a paired keyboard, remote or rotary controller drive CarPlay's knob alongside touch. */
     fun loadExternalController(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_EXTERNAL_CONTROLLER, false)
@@ -680,8 +650,7 @@ object AirPlayPersistence {
 
     fun loadLocationReportingEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            // Zeekr: on by default, the car's GPS to the iPhone (the startup asks for precise location if missing).
-            .getBoolean(KEY_LOCATION_REPORTING_ENABLED, com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
+            .getBoolean(KEY_LOCATION_REPORTING_ENABLED, false)
 
     fun saveLocationReportingEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -790,10 +759,30 @@ object AirPlayPersistence {
             .apply()
     }
 
-    fun loadFps(context: Context): Int = AirPlayDisplaySettings.sanitizeFps(
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getInt(KEY_FPS, 30),
-    )
+    /**
+     * One-time migration: persistMenuSettings() used to pin the old defaults (30fps, HEVC off,
+     * temporary bars off) for anyone who saved once. Only that exact untouched combination is
+     * cleared back to the new defaults; any manually changed value keeps the whole set.
+     */
+    fun migrateLegacyDefaults(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_LEGACY_DEFAULTS_MIGRATED, false)) return
+        val pinnedOld = prefs.contains(KEY_FPS) && prefs.getInt(KEY_FPS, 60) == 30 &&
+            prefs.contains(KEY_HEVC_ENABLED) && !prefs.getBoolean(KEY_HEVC_ENABLED, true) &&
+            prefs.contains(KEY_TEMPORARY_SYSTEM_BARS) && !prefs.getBoolean(KEY_TEMPORARY_SYSTEM_BARS, true)
+        val edit = prefs.edit().putBoolean(KEY_LEGACY_DEFAULTS_MIGRATED, true)
+        if (pinnedOld) {
+            edit.remove(KEY_FPS).remove(KEY_HEVC_ENABLED).remove(KEY_TEMPORARY_SYSTEM_BARS)
+        }
+        edit.apply()
+    }
+
+    fun loadFps(context: Context): Int {
+        migrateLegacyDefaults(context)
+        return AirPlayDisplaySettings.sanitizeFps(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_FPS, 60),
+        )
+    }
 
     /** Music buffer for the session's transport. Wireless and wired USB have separate settings. */
     fun loadMediaBufferMillis(context: Context, wireless: Boolean): Int {
@@ -807,9 +796,17 @@ object AirPlayPersistence {
         }
     }
 
-    /** CarPlay's buffered music (Apple Music sends ahead over TCP); off by default, applies at reconnect. */
+    /** CarPlay's buffered music (Apple Music sends ahead over TCP); on by default, applies at reconnect. */
     fun loadMainBufferedAudio(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_MAIN_BUFFERED_AUDIO, false)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_MAIN_BUFFERED_AUDIO, true)
+
+    /** Dolby 5.1 / APAC spatial audio offer; on by default, off falls back to plain AAC. */
+    fun loadSpatialAudio(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_SPATIAL_AUDIO, true)
+
+    fun saveSpatialAudio(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_SPATIAL_AUDIO, enabled).apply()
+    }
 
     fun saveMainBufferedAudio(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_MAIN_BUFFERED_AUDIO, enabled).apply()
@@ -856,31 +853,75 @@ object AirPlayPersistence {
     }
 
     /**
-     * Send each display's day/night appearance to the iPhone, not only the session-wide night mode
-     * ([com.shilapi.xcertplay.airplay.AirPlayConfig.displayAppearanceUpdates], #1445). Off by default:
-     * untested on a car. On by default on Zeekr, where the cluster started light and the dashboard map stayed light
-     * in the dark theme. Experimental, applies at reconnect.
+     * Experimental CarPlay Ultra (vehicle-state protocol). Off by default; applies at reconnect.
+     * Deliberately not in the settings backup, like the wheel long-press seek experiment: an
+     * imported settings file must not switch an experiment on.
      */
-    fun loadDisplayAppearanceUpdates(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_DISPLAY_APPEARANCE_UPDATES,
-            com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
+    fun loadCarPlayUltra(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_CARPLAY_ULTRA, com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
 
-    fun saveDisplayAppearanceUpdates(context: Context, enabled: Boolean) {
+    private const val KEY_ZEEKR_EQ_ENABLED = "zeekr_eq_enabled"
+    private const val KEY_ZEEKR_EQ_PRESET = "zeekr_eq_preset"
+    private const val KEY_ZEEKR_EQ_SVC_ENABLED = "zeekr_eq_svc_enabled"
+    private const val KEY_SURROUND_UPMIX_ENABLED = "surround_upmix_enabled"
+    private const val KEY_SURROUND_UPMIX_MODE = "surround_upmix_mode"
+
+    fun loadZeekrEqEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ZEEKR_EQ_ENABLED, com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
+
+    fun saveZeekrEqEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_DISPLAY_APPEARANCE_UPDATES, enabled).apply()
+            .putBoolean(KEY_ZEEKR_EQ_ENABLED, enabled).apply()
     }
 
-    /**
-     * Bound the connections the AirPlay listener keeps and close one that does not pair in time
-     * ([com.shilapi.xcertplay.airplay.AirPlayConfig.limitControlConnections]). Off by default: it has
-     * not run on a car over USB yet, and over Wi-Fi only together with other changes. Experimental, applies at reconnect.
-     */
-    fun loadLimitControlConnections(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_LIMIT_CONTROL_CONNECTIONS, false)
+    /** Saved EQ preset ordinal (0=ZEEKR_HARMAN default, matching ZeekrEqProcessor.Preset.entries). */
+    fun loadZeekrEqPreset(context: Context): Int =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_ZEEKR_EQ_PRESET, 0).coerceIn(0, 6)
 
-    fun saveLimitControlConnections(context: Context, enabled: Boolean) {
+    fun saveZeekrEqPreset(context: Context, ordinal: Int) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_LIMIT_CONTROL_CONNECTIONS, enabled).apply()
+            .putInt(KEY_ZEEKR_EQ_PRESET, ordinal.coerceIn(0, 6)).apply()
+    }
+
+    /** Speed-compensated EQ loudness gain (gentle 0..+5 dB curve with limiter; on by default on Zeekr). */
+    fun loadZeekrEqSvcEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ZEEKR_EQ_SVC_ENABLED, com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
+
+    fun saveZeekrEqSvcEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_ZEEKR_EQ_SVC_ENABLED, enabled).apply()
+    }
+
+    /** Surround upmix mode: 0 = OFF, 1 = 5.1, 2 = 7.1. Defaults to OFF for stereo-only amps. */
+    fun loadSurroundUpmixMode(context: Context): Int {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.contains(KEY_SURROUND_UPMIX_MODE)) {
+            return prefs.getInt(KEY_SURROUND_UPMIX_MODE, 0).coerceIn(0, 2)
+        }
+        return if (prefs.getBoolean(KEY_SURROUND_UPMIX_ENABLED, false)) 1 else 0
+    }
+
+    fun saveSurroundUpmixMode(context: Context, mode: Int) {
+        val clamped = mode.coerceIn(0, 2)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_SURROUND_UPMIX_MODE, clamped)
+            .putBoolean(KEY_SURROUND_UPMIX_ENABLED, clamped != 0)
+            .apply()
+    }
+
+    fun loadSurroundUpmixEnabled(context: Context): Boolean = loadSurroundUpmixMode(context) != 0
+
+    fun saveSurroundUpmixEnabled(context: Context, enabled: Boolean) {
+        saveSurroundUpmixMode(context, if (enabled) 1 else 0)
+    }
+
+    fun saveCarPlayUltra(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_CARPLAY_ULTRA, enabled).apply()
     }
 
     /** Offer no CarPlay audio, so the iPhone keeps audio on its Bluetooth link with the car; applies at reconnect. */
@@ -891,18 +932,6 @@ object AirPlayPersistence {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_CAR_BLUETOOTH_AUDIO, enabled).apply()
     }
 
-    /**
-     * With car Bluetooth audio on, ask the car's Bluetooth player to take audio focus back when the iPhone plays (#1450).
-     * Read at each use, so a change applies without reconnecting.
-     */
-    fun loadCarBluetoothMusicFocus(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_CAR_BLUETOOTH_MUSIC_FOCUS, false)
-
-    fun saveCarBluetoothMusicFocus(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_CAR_BLUETOOTH_MUSIC_FOCUS, enabled).apply()
-    }
-
     /** Drop the car's own Bluetooth music link to the session's iPhone while CarPlay runs (#1343); applies at reconnect. */
     fun loadCarMusicLinkDrop(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_CAR_MUSIC_LINK_DROP, false)
@@ -911,11 +940,16 @@ object AirPlayPersistence {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_CAR_MUSIC_LINK_DROP, enabled).apply()
     }
 
-    fun loadSmoothVideo(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_SMOOTH_VIDEO, false)
+    fun loadSmoothVideo(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // Smooth and Direct are mutually exclusive; Direct explicitly on wins over Smooth default.
+        return prefs.getBoolean(KEY_SMOOTH_VIDEO, true) && !prefs.getBoolean(KEY_DIRECT_VIDEO_OUTPUT, false)
+    }
 
     fun saveSmoothVideo(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_SMOOTH_VIDEO, enabled).apply()
+        val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_SMOOTH_VIDEO, enabled)
+        if (enabled) edit.putBoolean(KEY_DIRECT_VIDEO_OUTPUT, false)
+        edit.apply()
     }
 
     /** MediaTek's legacy low-latency/no-reorder decoder path; opt-in and applied at reconnect. */
@@ -927,78 +961,23 @@ object AirPlayPersistence {
             .putBoolean(KEY_MTK_DECODER_TUNING, enabled).apply()
     }
 
-    /** One switch for slow head units; see WeakDeviceProfile. The previous values live under their own keys. */
-    fun loadWeakDeviceMode(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_WEAK_DEVICE_MODE, false)
-
-    fun saveWeakDeviceMode(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_WEAK_DEVICE_MODE, enabled).apply()
-    }
-
-    /** The values in force before the mode was last turned on, or null when none were saved. */
-    fun loadWeakDevicePrevious(context: Context): WeakDeviceProfile.Snapshot? {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val keys = listOf(
-            KEY_WEAK_DEVICE_PREV_DISPLAY_SCALE_PERCENT,
-            KEY_WEAK_DEVICE_PREV_DIRECT_VIDEO_OUTPUT,
-            KEY_WEAK_DEVICE_PREV_WIRELESS_MUSIC_BUFFER_MILLIS,
-        )
-        if (keys.any { !prefs.contains(it) }) return null
-        return WeakDeviceProfile.Snapshot(
-            displayScalePercent = prefs.getInt(KEY_WEAK_DEVICE_PREV_DISPLAY_SCALE_PERCENT, 100),
-            directVideoOutput = prefs.getBoolean(KEY_WEAK_DEVICE_PREV_DIRECT_VIDEO_OUTPUT, false),
-            wirelessMusicBufferMillis = prefs.getInt(KEY_WEAK_DEVICE_PREV_WIRELESS_MUSIC_BUFFER_MILLIS, 300),
-        )
-    }
-
-    fun saveWeakDevicePrevious(context: Context, snapshot: WeakDeviceProfile.Snapshot) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putInt(KEY_WEAK_DEVICE_PREV_DISPLAY_SCALE_PERCENT, snapshot.displayScalePercent)
-            .putBoolean(KEY_WEAK_DEVICE_PREV_DIRECT_VIDEO_OUTPUT, snapshot.directVideoOutput)
-            .putInt(KEY_WEAK_DEVICE_PREV_WIRELESS_MUSIC_BUFFER_MILLIS, snapshot.wirelessMusicBufferMillis)
-            .apply()
-    }
-
-    fun clearWeakDevicePrevious(context: Context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .remove(KEY_WEAK_DEVICE_PREV_DISPLAY_SCALE_PERCENT)
-            .remove(KEY_WEAK_DEVICE_PREV_DIRECT_VIDEO_OUTPUT)
-            .remove(KEY_WEAK_DEVICE_PREV_WIRELESS_MUSIC_BUFFER_MILLIS)
-            .apply()
-    }
-
-    /** Applies the weak head-unit profile, saving the current values first so they can be restored. */
-    fun applyWeakDeviceProfile(context: Context) {
-        saveWeakDevicePrevious(context, WeakDeviceProfile.Snapshot(
-            displayScalePercent = loadDisplayScalePercent(context),
-            directVideoOutput = loadDirectVideoOutput(context),
-            wirelessMusicBufferMillis = loadMediaBufferMillis(context, wireless = true),
-        ))
-        val targets = WeakDeviceProfile.targets()
-        // A slower unit may already run below 75%: the mode must never raise
-        // the resolution it claims to lower.
-        saveDisplayScalePercent(context, minOf(loadDisplayScalePercent(context), targets.displayScalePercent))
-        saveDirectVideoOutput(context, targets.directVideoOutput)
-        saveMediaBufferMillis(context, wireless = true, targets.wirelessMusicBufferMillis)
-        saveWeakDeviceMode(context, true)
-    }
-
-    /** Restores the values saved when the profile was applied, or the factory defaults. */
-    fun restoreWeakDeviceProfile(context: Context) {
-        val previous = loadWeakDevicePrevious(context) ?: WeakDeviceProfile.defaults()
-        saveDisplayScalePercent(context, previous.displayScalePercent)
-        saveDirectVideoOutput(context, previous.directVideoOutput)
-        saveMediaBufferMillis(context, wireless = true, previous.wirelessMusicBufferMillis)
-        clearWeakDevicePrevious(context)
-        saveWeakDeviceMode(context, false)
-    }
-
     fun loadDirectVideoOutput(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_DIRECT_VIDEO_OUTPUT, false)
 
     fun saveDirectVideoOutput(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_DIRECT_VIDEO_OUTPUT, enabled).apply()
+        val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_DIRECT_VIDEO_OUTPUT, enabled)
+        if (enabled) edit.putBoolean(KEY_SMOOTH_VIDEO, false)
+        edit.apply()
+    }
+
+    /** Declared-pixel budget tier; defaults to full size, applies at the next connection. */
+    fun loadPixelBudgetTier(context: Context): CarPlayPixelBudget.Tier =
+        CarPlayPixelBudget.fromName(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_PIXEL_BUDGET_TIER, null))
+
+    fun savePixelBudgetTier(context: Context, tier: CarPlayPixelBudget.Tier) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_PIXEL_BUDGET_TIER, tier.name).apply()
     }
 
     fun loadFpsCounter(context: Context): Boolean =
@@ -1006,14 +985,6 @@ object AirPlayPersistence {
 
     fun saveFpsCounter(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_FPS_COUNTER, enabled).apply()
-    }
-
-    /** Video decoder lifecycle guard (Advanced → Media): off by default, read when a connection starts. */
-    fun loadVideoLifecycleGuard(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_VIDEO_LIFECYCLE_GUARD, false)
-
-    fun saveVideoLifecycleGuard(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_VIDEO_LIFECYCLE_GUARD, enabled).apply()
     }
 
     fun loadLowLatencyDecoder(context: Context): Boolean =
@@ -1070,6 +1041,7 @@ object AirPlayPersistence {
     }
 
     fun saveFps(context: Context, fps: Int) {
+        migrateLegacyDefaults(context)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putInt(KEY_FPS, AirPlayDisplaySettings.sanitizeFps(fps))
             .apply()
@@ -1280,7 +1252,8 @@ object AirPlayPersistence {
 
     /** Whether to renegotiate resolution when entering/exiting freeform floating windows or launcher PiP. */
     fun loadAdaptPipResolution(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ADAPT_PIP_RESOLUTION, false)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ADAPT_PIP_RESOLUTION, com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
 
     fun saveAdaptPipResolution(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ADAPT_PIP_RESOLUTION, enabled).apply()
@@ -1649,10 +1622,9 @@ object AirPlayPersistence {
             .apply()
     }
 
-    fun loadHideTopBar(context: Context): Boolean =
+    fun loadHideTopBar(context: Context, inCarPlay: Boolean = false): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            // Zeekr keeps the car's status bar and dock visible by default.
-            .getBoolean(KEY_HIDE_TOP_BAR, !com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
+            .getBoolean(KEY_HIDE_TOP_BAR, inCarPlay || !com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
 
     fun saveHideTopBar(context: Context, hide: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -1671,11 +1643,14 @@ object AirPlayPersistence {
     }
 
     /** Optional three-finger upward reveal; does not alter the saved bar visibility preference. */
-    fun loadTemporarySystemBars(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_TEMPORARY_SYSTEM_BARS, false)
+    fun loadTemporarySystemBars(context: Context): Boolean {
+        migrateLegacyDefaults(context)
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_TEMPORARY_SYSTEM_BARS, true)
+    }
 
     fun saveTemporarySystemBars(context: Context, enabled: Boolean) {
+        migrateLegacyDefaults(context)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_TEMPORARY_SYSTEM_BARS, enabled)
             .apply()
@@ -1694,7 +1669,7 @@ object AirPlayPersistence {
     /** Opens CarPlay in DiPlay's own task, for launchers that show that task in a card (#463). */
     fun loadCarPlaySameTask(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_CARPLAY_SAME_TASK, false)
+            .getBoolean(KEY_CARPLAY_SAME_TASK, com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
 
     fun saveCarPlaySameTask(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_show_diagnostic_qr">Hiện mã QR chẩn đoán</string>
+    <string name="settings_diag_qr_caption">Ảnh chụp chẩn đoán ngoại tuyến (%1$d byte, ECC M, mức rút gọn %2$d). Quét bằng camera điện thoại để sao chép văn bản thuần.</string>
+    <string name="settings_diag_summary_app">Ứng dụng: %1$s %2$s (%3$d) · Thiết bị: %4$s · API %5$d</string>
+    <string name="settings_diag_summary_conn">Liên kết: %1$s (%2$s) · Luồng main=%3$d card=%4$d map=%5$d</string>
+    <string name="settings_diag_summary_display_hit">Màn hình HUD: id=%1$d (%2$d×%3$d, quy tắc %4$s, tổng=%5$d)</string>
+    <string name="settings_diag_summary_display_unclassified">Màn hình HUD: chưa chọn (tổng=%1$d; màn hình trình chiếu chưa phân loại id=%2$d %3$d×%4$d)</string>
+    <string name="settings_diag_summary_display_none">Màn hình HUD: không phát hiện (tổng=%1$d)</string>
+    <string name="settings_diag_summary_hab">HAB: hỗ trợ=%1$d (%2$s) · mở=%3$d · ngắt=%4$d</string>
+    <string name="settings_diag_summary_ecarx">ECARX: car=%1$d fn=%2$d dim=%3$s navi=%4$d · funcId=[%5$s,%6$s]</string>
+    <string name="settings_diag_summary_err">Lỗi gần nhất: %1$s</string>
+    <string name="settings_diag_summary_none">không có</string>
+    <string name="settings_hud_self_test">HUD self-test</string>
+    <string name="settings_hud_self_test_select">Select displays. Other screens show A (2 s, no projection) then B (4 s, with projection); D0 shows the in-app card for 3 s only.</string>
+    <string name="settings_hud_self_test_start">Start</string>
+    <string name="settings_hud_self_test_none_selected">Select at least one display</string>
+    <string name="settings_hud_self_test_busy">HUD self-test is already running</string>
+    <string name="settings_hud_self_test_question">Where did you see the test card?</string>
+    <string name="settings_hud_self_test_phase_question">Which card did you see?</string>
+    <string name="settings_hud_self_test_phase_a">Only A</string>
+    <string name="settings_hud_self_test_phase_b">Only B</string>
+    <string name="settings_hud_self_test_phase_ab">Both A and B</string>
+    <string name="settings_hud_self_test_seen_none">Not seen on any screen</string>
+    <string name="settings_hud_self_test_seen_other">Other screen (enter display id)</string>
+    <string name="settings_hud_self_test_other_hint">Display id</string>
+    <string name="settings_hud_self_test_invalid_other">Enter a valid display id</string>
+    <string name="settings_hud_self_test_result_title">HUD self-test result</string>
+    <string name="settings_hud_self_test_result_message">VERDICT: %1$s\n\n%2$s</string>
+    <string name="settings_hud_self_test_d0_label">D0 (main screen, card style only)</string>
+    <string name="settings_hud_self_test_display">D%1$d  %2$d×%3$d  f=0x%4$s  %5$s</string>
+    <string name="settings_diag_summary_self">HUD self-test: %1$s</string>
+</resources>

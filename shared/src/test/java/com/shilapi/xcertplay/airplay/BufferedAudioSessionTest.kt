@@ -23,6 +23,54 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34])
 class BufferedAudioSessionTest {
     @Test
+    fun apacFlushUsesMediaTimeWhenPresentAndKeepsRtpOnlyFlushes() {
+        val timing = ApacBufferedTiming()
+        val now = BufferedAudioStream.millisToNtp(3_900_000_000_000L)
+        assertEquals(77L, timing.flushTimestamp(mapOf("flushUntilTS" to 77L), now))
+        assertEquals(72_000L, timing.flushTimestamp(mapOf("flushUntilTS" to 77L,
+            "flushUntilMediaTimeValue" to 1500L, "flushUntilMediaTimeScale" to 1000), now))
+        val anchor = timing.anchor(now)
+        assertEquals(77L, anchor["rtpTime"])
+        assertEquals(1500L, anchor["mediaTimeValue"])
+        assertEquals(1000, anchor["mediaTimeScale"])
+    }
+
+    @Test
+    fun referenceApacProfileNegotiatesAndAcceptsCookiesOnlyForItsOwnStream() {
+        val engine = CarPlayMediaEngine(object : MediaSink {})
+        val apac = session(media = engine, apacAudio = true)
+        val other = session(media = engine)
+        val setup = validSetup() + mapOf("audioFormatIndex" to 68, "packetFormatAPAP" to true,
+            "audioFormat" to 0, "ct" to 0)
+        val cookie = BplistCodec.encode(mapOf("magicCookieID" to 7L, "magicCookie" to ByteArray(14)))
+        try {
+            assertEquals(listOf(68, 65, 23), apac.dolbyBufferedOffer)
+            assertEquals(400, handle(apac, "SETMAGICCOOKIE", cookie).status)
+            assertNull(engine.onBufferedAudio(apac, setup + ("audioFormatIndex" to 67)))
+            assertNull(engine.onBufferedAudio(apac, setup + ("packetFormatAPAP" to false)))
+            assertTrue(engine.onBufferedAudio(apac, setup) != null)
+            assertEquals(200, handle(apac, "SETMAGICCOOKIE", cookie).status)
+            assertEquals(400, handle(other, "SETMAGICCOOKIE", cookie).status)
+            assertEquals(400, handle(apac, "SETMAGICCOOKIE",
+                BplistCodec.encode(mapOf("magicCookieID" to 7L, "magicCookie" to ByteArray(4097)))).status)
+        } finally { apac.close(); other.close() }
+    }
+
+    @Test
+    fun acceptsOnlyOfferedDolbyAndAllowsAacBootstrap() {
+        val engine = CarPlayMediaEngine(object : MediaSink {})
+        val session = session(media = engine, dolbyFormats = listOf(50))
+        val dolby = validSetup() - setOf("audioFormat", "ct", "spf") +
+            mapOf("audioFormatIndex" to 50, "packetFormatAPAP" to true)
+        try {
+            assertNull(engine.onBufferedAudio(session, dolby + ("audioFormatIndex" to 51)))
+            assertNull(engine.onBufferedAudio(session, dolby + ("packetFormatAPAP" to false)))
+            assertTrue(engine.onBufferedAudio(session, dolby) != null)
+            assertTrue(engine.onBufferedAudio(session, validSetup()) != null)
+        } finally { session.close() }
+    }
+
+    @Test
     fun disabledOutputDeclinesType103BeforeCallingTheMediaHandler() {
         var setups = 0
         val session = session(disabled = true, media = object : AirPlayMediaHandler {
@@ -306,14 +354,20 @@ class BufferedAudioSessionTest {
         AirPlaySession::class.java.getDeclaredMethod("handle", RtspMessage.Request::class.java).apply { isAccessible = true }
             .invoke(session, RtspMessage.Request(method, "rtsp://test", "RTSP/1.0", emptyMap(), body)) as RtspMessage.Response
 
-    private fun session(disabled: Boolean = false, media: AirPlayMediaHandler): AirPlaySession = AirPlaySession(
+    private fun session(
+        disabled: Boolean = false,
+        media: AirPlayMediaHandler,
+        dolbyFormats: List<Int> = emptyList(),
+        apacAudio: Boolean = false,
+    ): AirPlaySession = AirPlaySession(
         socket = object : Socket() {
             override fun getRemoteSocketAddress(): SocketAddress = InetSocketAddress(InetAddress.getLoopbackAddress(), 1234)
         },
         config = AirPlayConfig(
             deviceName = "test", deviceId = "02:00:00:00:00:02", btMac = "02:00:00:00:00:01", sourceVersion = "1.0",
             main = AirPlayDisplayConfig(widthPixels = 800, heightPixels = 480),
-            mainBufferedAudio = true, disableAudioOutput = disabled,
+            mainBufferedAudio = true, disableAudioOutput = disabled, dolbyBufferedFormats = dolbyFormats,
+            apacBufferedAudio = apacAudio,
         ),
         identity = AirPlayIdentity.generate(), pairings = PairingStore(), mfi = null,
         listener = object : AirPlaySessionListener {}, media = media,

@@ -14,12 +14,6 @@ internal enum class AudioChannel {
     NAVIGATION,
 }
 
-/**
- * The channel as a report line names it. "PHONE " marks the iPhone's own log lines, which the report drops, and
- * a line naming a call's channel went with them (#647, #1451).
- */
-internal fun AudioChannel?.reportName(): String = if (this == AudioChannel.PHONE) "CALL" else toString()
-
 internal enum class AudioContentType {
     MUSIC,
     SPEECH,
@@ -75,11 +69,12 @@ internal object AudioChannelMapper {
         payloadType: Int,
         navigationStreamType: Int,
     ): AudioChannelSelection = when (audioType) {
-        "telephony" -> AudioChannelSelection(AudioChannel.PHONE, AudioContentType.SPEECH)
-        "speechrecognition" ->
+        "telephony", "phone", "phonecall", "ringtone" ->
+            AudioChannelSelection(AudioChannel.PHONE, AudioContentType.SPEECH)
+        "speechrecognition", "speech_recognition", "siri", "assistant" ->
             AudioChannelSelection(AudioChannel.ASSISTANT, AudioContentType.SPEECH)
         "media" -> AudioChannelSelection(AudioChannel.MEDIA, AudioContentType.MUSIC)
-        "default", "alert", "compatibility" ->
+        "default", "alert", "compatibility", "navigation", "guidance" ->
             AudioChannelSelection(AudioChannel.NAVIGATION, AudioContentType.SPEECH, navigationStreamType)
         else -> mainHighAudioOrNavigation(payloadType, navigationStreamType)
     }
@@ -89,12 +84,14 @@ internal object AudioChannelMapper {
         payloadType: Int,
         navigationStreamType: Int,
     ): AudioChannelSelection = when (audioType) {
-        "telephony" -> AudioChannelSelection(AudioChannel.PHONE, AudioContentType.SPEECH)
-        "speechrecognition" ->
+        "telephony", "phone", "phonecall", "ringtone" ->
+            AudioChannelSelection(AudioChannel.PHONE, AudioContentType.SPEECH)
+        "speechrecognition", "speech_recognition", "siri", "assistant" ->
             AudioChannelSelection(AudioChannel.ASSISTANT, AudioContentType.SPEECH)
         "media", "compatibility" ->
             AudioChannelSelection(AudioChannel.MEDIA, AudioContentType.MUSIC)
-        "default", "alert" -> AudioChannelSelection(AudioChannel.NAVIGATION, AudioContentType.SPEECH, navigationStreamType)
+        "default", "alert", "navigation", "guidance" ->
+            AudioChannelSelection(AudioChannel.NAVIGATION, AudioContentType.SPEECH, navigationStreamType)
         else -> mainHighAudioOrNavigation(payloadType, navigationStreamType)
     }
 

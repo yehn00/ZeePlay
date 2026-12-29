@@ -34,7 +34,7 @@ class CarPlayPlaybackStatus {
         val media = runCatching { body.optionalGroup(MEDIA_ITEM) }.getOrNull()
         val playback = runCatching { body.optionalGroup(PLAYBACK) }.getOrNull()
         val previous = nowPlaying
-        val next = previous.copy(
+        var next = previous.copy(
             title = media.updatedString(TITLE, previous.title),
             album = media.updatedString(ALBUM, previous.album),
             artist = media.updatedString(ARTIST, previous.artist),
@@ -44,6 +44,12 @@ class CarPlayPlaybackStatus {
             elapsedMillis = playback.updatedU32(ELAPSED, previous.elapsedMillis),
             playing = playback.updatedStatus(previous.playing),
         )
+        if (previous.elapsedMillis != null && playback?.has(ELAPSED) != true &&
+            ((previous.title != null && next.title != previous.title) ||
+                (previous.artist != null && next.artist != previous.artist) ||
+                (previous.sourceApp != null && next.sourceApp != previous.sourceApp))) {
+            next = next.copy(elapsedMillis = 0L)
+        }
         if (next == previous) return null
         nowPlaying = next
         return next

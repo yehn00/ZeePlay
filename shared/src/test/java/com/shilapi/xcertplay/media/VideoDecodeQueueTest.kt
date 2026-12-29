@@ -5,6 +5,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VideoDecodeQueueTest {
+    @Test fun constantBacklogCannotSuppressEveryFrame() {
+        val queue = VideoDecodeQueue(60, 8 * 1024 * 1024)
+        val interval = 16_666_667L
+        val start = 1_000_000_000L
+        repeat(8) { queue.offer(VideoJob.Frame(byteArrayOf(1), start + it * interval)) }
+        var lastShown = 0L
+        var shown = 0
+        repeat(600) {
+            val now = start + (it + 8) * interval
+            queue.offer(VideoJob.Frame(byteArrayOf(1), now))
+            queue.poll(0)
+            assertTrue(queue.hasLateFrame(now))
+            if (!queue.canSkipPresentation(now, lastShown)) {
+                lastShown = now
+                shown++
+            }
+        }
+        assertEquals(300, shown)
+    }
     @Test fun lostReferenceChainWaitsForSuccessfullyQueuedKeyframe() {
         val chain = VideoReferenceChain()
         val predicted = byteArrayOf(0, 0, 0, 1, 0x41, 1)
@@ -112,6 +131,39 @@ class VideoDecodeQueueTest {
         ))
         assertEquals(3, attempts)
         assertEquals(-1, DecoderInputPump.acquire(running = { false }, drain = { fail() }, dequeue = { fail(); 0 }))
+    }
+
+    @Test fun recentVideoOutputKeepsThePendingInputWithoutExtendingTheWaitForever() {
+        var now = 0L
+        var lastOutput = 0L
+        var alwaysProgressing = false
+        fun acquire() = DecoderInputPump.acquire(
+            running = { true },
+            drain = {
+                now += 10
+                if (alwaysProgressing || now == 20L || now == 40L) lastOutput = now
+            },
+            dequeue = { if (!alwaysProgressing && now == 60L) 4 else -1 },
+            nanoTime = { now }, timeoutNs = 30, lastOutputNs = { lastOutput },
+        )
+        assertEquals(4, acquire())
+        alwaysProgressing = true
+        now = 0L
+        assertEquals(-1, acquire())
+        assertEquals(90L, now)
+    }
+
+    @Test fun catchupStopsAtAControlBarrierAndDoesNotDropTheFinalFrame() {
+        val queue = VideoDecodeQueue()
+        val old = VideoJob.Frame(byteArrayOf(1), receivedNs = 1_000_000L)
+        queue.offer(old)
+        assertFalse(queue.hasLateFrame(100_000_000L))
+        assertTrue(queue.hasLateFrame(101_000_000L))
+        assertEquals(old, queue.poll(0))
+        assertFalse(queue.hasLateFrame(500_000_000L))
+        queue.offer(VideoJob.RefreshPicture)
+        queue.offer(old)
+        assertFalse(queue.hasLateFrame(500_000_000L))
     }
     @Test fun aWaitShorterThanOneDrainStillDrainsAndRetriesOnce() {
         // Audio caps the wait at 100 ms (#649); a blocking track write can take longer than that.

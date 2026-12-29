@@ -6,9 +6,9 @@ import android.content.ServiceConnection
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
+import com.shilapi.xcertplay.airplay.UltraVehicleDataSource
 import com.shilapi.xcertplay.transport.VehicleSpeedSource
 import com.shilapi.xcertplay.transport.VehicleStatusProvider
-import java.lang.reflect.Proxy
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -32,6 +32,11 @@ internal class ZeekrVehicleData(
     private var retryAt = 0L
     private var lastSummaryAt = 0L
     private var lastPollAt = 0L
+    @Volatile private var activeChannelName: String = CHANNEL_NONE
+    @Volatile private var fallbackSample: VehicleTelemetrySample? = null
+    private var pipeline: ZeekrVehicleTelemetryPipeline? = null
+
+    fun activeChannel(): String = activeChannelName
 
     private val speedClients = mutableSetOf<Any>()
     override fun speed(): VehicleSpeedSource = object : VehicleSpeedSource {
@@ -59,6 +64,33 @@ internal class ZeekrVehicleData(
     }
     override val battery = VehicleStatusProvider { touch(); state.battery(clock()) }
     override fun diagnostic(): String = state.status()
+
+    /**
+     * Read-only Ultra provider sharing this source's sensor connection; never a second
+     * bind. One instance for the source's life, so fields seen during warm-up or an
+     * earlier connection stay declarable on the next one.
+     */
+    private val extendedReader by lazy { ZeekrExtendedVehicleReader(context.applicationContext) }
+    private val ultraProvider by lazy {
+        ZeekrUltraVehicleDataProvider(
+            snapshot = {
+                touch()
+                val primary = state.snapshot(clock())
+                val fb = fallbackSample?.toSnapshot()
+                mergeSnapshot(primary, fb)
+            },
+            extended = {
+                val primary = extendedReader.latest()
+                val fb = fallbackSample?.toExtendedReading()
+                mergeExtended(primary, fb)
+            },
+        )
+    }
+
+    fun ultraVehicleData(): ZeekrUltraVehicleDataProvider = ultraProvider
+
+    override fun ultraVehicleData(labels: UltraVehicleLabels): UltraVehicleDataSource =
+        ZeekrUltraVehicleDataSource(ultraProvider, labels)
     override fun parked(): Boolean? { touch(); return state.parked(clock()) }
 
     override fun warmUp() = ensureWorker(resetFailures = true)
@@ -105,7 +137,10 @@ internal class ZeekrVehicleData(
         }
         lastPollAt = now
         if (client == null) {
-            if (attempts >= 3 || now < retryAt) return
+            if (attempts >= 3 || now < retryAt) {
+                pollPipelineFallback(activeGeneration)
+                return
+            }
             ticket = state.begin(now)
             val openingTicket = ticket
             attempts++
@@ -113,9 +148,14 @@ internal class ZeekrVehicleData(
             connectedAt = now
         }
         val readingClient = client ?: return
-        if (readingClient.lost) { fail(activeGeneration, IllegalStateException("CarSensor disconnected")); return }
+        if (readingClient.lost) {
+            fail(activeGeneration, IllegalStateException("CarSensor disconnected"))
+            pollPipelineFallback(activeGeneration)
+            return
+        }
         if (!readingClient.ready()) {
             if (clock() - connectedAt >= CONNECT_TIMEOUT_NS) fail(activeGeneration, IllegalStateException("CarSensor not ready"))
+            pollPipelineFallback(activeGeneration)
             return
         }
         // A service-loss callback retires the epoch immediately, including during a slow read.
@@ -127,11 +167,79 @@ internal class ZeekrVehicleData(
         val afterRead = clock() // New events may arrive during RPC, so do not compare with a pre-read clock.
         if (!current(activeGeneration) || readingClient.lost) { state.invalidate(ticket); return }
         state.publish(ticket, speed, gear, battery, afterRead, speedWanted, range)
+        val primarySnap = state.snapshot(afterRead)
+        val needsFallback = speed == null || gear == null || battery == null || range == null
+        val fbSample = if (needsFallback) readPipeline() else null
+        fallbackSample = fbSample
+        activeChannelName = when {
+            primarySnap != null && (primarySnap.speedKmh != null || primarySnap.gear != null ||
+                primarySnap.batteryPercent != null || primarySnap.rangeKm != null) -> CHANNEL_SENSOR
+            fbSample != null -> fbSample.channel
+            else -> CHANNEL_NONE
+        }
+        // Warm-up reads count towards the Ultra declaration, even with no iPhone yet.
+        // observe() never touches the connection, so idle retirement still applies.
+        ultraProvider.observe(mergeSnapshot(primarySnap, fbSample?.toSnapshot()))
+        runCatching {
+            extendedReader.start()
+            val ext = mergeExtended(extendedReader.poll(), fbSample?.toExtendedReading())
+            ultraProvider.observeExtended(ext)
+        }
+        UltraDiagnostics.updateVehicle(fields = ultraProvider.declaredFields().size, channel = activeChannelName)
+        UltraDiagnostics.clearVehicleError()
         attempts = 0
         if (afterRead - lastSummaryAt >= 30_000_000_000L) {
-            Log.i(TAG, state.status())
+            Log.i(TAG, "${state.status()} channel=$activeChannelName")
             lastSummaryAt = afterRead
         }
+    }
+
+    private fun readPipeline(): VehicleTelemetrySample? = runCatching {
+        val active = pipeline ?: ZeekrVehicleTelemetryPipeline(context.applicationContext, clock).also {
+            pipeline = it
+            it.start()
+        }
+        active.poll()
+    }.getOrNull()
+
+    private fun pollPipelineFallback(activeGeneration: Long) {
+        if (!current(activeGeneration)) return
+        val fbSample = readPipeline()
+        fallbackSample = fbSample
+        activeChannelName = fbSample?.channel ?: CHANNEL_NONE
+        if (fbSample != null) {
+            ultraProvider.observe(fbSample.toSnapshot())
+            ultraProvider.observeExtended(fbSample.toExtendedReading())
+            UltraDiagnostics.updateVehicle(fields = ultraProvider.declaredFields().size, channel = activeChannelName)
+        }
+    }
+
+    private fun mergeSnapshot(primary: ZeekrVehicleSnapshot?, fb: ZeekrVehicleSnapshot?): ZeekrVehicleSnapshot? {
+        if (primary == null) return fb
+        if (fb == null) return primary
+        return ZeekrVehicleSnapshot(
+            gear = primary.gear ?: fb.gear,
+            speedKmh = primary.speedKmh ?: fb.speedKmh,
+            batteryPercent = primary.batteryPercent ?: fb.batteryPercent,
+            rangeKm = primary.rangeKm ?: fb.rangeKm,
+        )
+    }
+
+    private fun mergeExtended(
+        primary: ZeekrExtendedVehicleReader.ExtendedReading?,
+        fb: ZeekrExtendedVehicleReader.ExtendedReading?,
+    ): ZeekrExtendedVehicleReader.ExtendedReading? {
+        if (primary == null) return fb
+        if (fb == null) return primary
+        return primary.copy(
+            odometerKm = primary.odometerKm ?: fb.odometerKm,
+            charging = primary.charging ?: fb.charging,
+            batteryEnergyKwh = primary.batteryEnergyKwh ?: fb.batteryEnergyKwh,
+            tyrePressureKpa = if (primary.tyrePressureKpa.any { it != null }) primary.tyrePressureKpa else fb.tyrePressureKpa,
+            tyreTemperatureC = if (primary.tyreTemperatureC.any { it != null }) primary.tyreTemperatureC else fb.tyreTemperatureC,
+            outsideTemperatureC = primary.outsideTemperatureC ?: fb.outsideTemperatureC,
+            cabinTemperatureC = primary.cabinTemperatureC ?: fb.cabinTemperatureC,
+        )
     }
 
     private fun fail(activeGeneration: Long, error: Throwable) {
@@ -142,6 +250,11 @@ internal class ZeekrVehicleData(
         retryAt = clock() + 2_000_000_000L
         var cause = error
         while (cause is java.lang.reflect.InvocationTargetException && cause.targetException != null) cause = cause.targetException
+        UltraDiagnostics.updateVehicle(
+            fields = ultraProvider.declaredFields().size,
+            error = "veh:${cause.javaClass.simpleName}",
+            channel = activeChannelName,
+        )
         Log.w(TAG, "CarSensor unavailable (${cause.javaClass.simpleName}); attempt=$attempts/3")
     }
 
@@ -155,6 +268,10 @@ internal class ZeekrVehicleData(
         // Keep the retiring worker visible until cleanup finishes; warmUp never waits on vendor RPC.
         runCatching { client?.close() }
         client = null
+        runCatching { pipeline?.stop() }
+        pipeline = null
+        fallbackSample = null
+        activeChannelName = CHANNEL_NONE
         synchronized(this) { if (worker === retiring) worker = null }
         retiring?.shutdown()
     }
@@ -165,10 +282,20 @@ internal class ZeekrVehicleData(
         closed = true
         generation++
         state.invalidate(ticket)
-        val retiring = worker ?: return
+        fallbackSample = null
+        activeChannelName = CHANNEL_NONE
+        val retiring = worker ?: run {
+            runCatching { extendedReader.stop() }
+            runCatching { pipeline?.stop() }
+            pipeline = null
+            return
+        }
         retiring.execute {
             runCatching { client?.close() }
             client = null
+            runCatching { pipeline?.stop() }
+            pipeline = null
+            runCatching { extendedReader.stop() }
         }
         worker = null
         retiring.shutdown()
@@ -200,45 +327,48 @@ internal class ReflectiveZeekrSensorClient(context: Context, private val disconn
     private var manager: Any? = null
     private var listener: Any? = null
     private var supported = emptySet<Int>()
+    private val registeredIds = LinkedHashSet<Int>()
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) { if (!closed) bound = true }
         override fun onServiceDisconnected(name: ComponentName) { bound = false; lost = true; disconnected() }
         override fun onBindingDied(name: ComponentName) { bound = false; lost = true; disconnected() }
     }
-    private val car = Class.forName("android.car.Car")
-        .getMethod("createCar", Context::class.java, ServiceConnection::class.java)
-        .invoke(null, context, connection)?.let { created ->
-            try { invoke(created, "connect"); created } catch (error: Throwable) {
-                runCatching { invoke(created, "disconnect") }
-                throw error
+    private val car: Any = run {
+        val created = createCarThreeTier(context, connection) { _, ready ->
+            if (closed) return@createCarThreeTier
+            if (ready) {
+                bound = true
+            } else {
+                bound = false
+                lost = true
+                disconnected()
             }
         } ?: error("android.car service missing")
+        try {
+            if (connectCarIfNeeded(created)) bound = true
+            created.car
+        } catch (error: Throwable) {
+            runCatching { invoke(created.car, "disconnect") }
+            throw error
+        }
+    }
 
     override fun ready(): Boolean {
-        if (!bound || closed || lost || invoke(car, "isConnected") != true) return false
+        if (closed || lost) return false
+        if (!bound && isCarConnected(car)) bound = true
+        if (!bound || !isCarConnected(car)) return false
         if (manager != null) return true
         val next = invoke(car, "getCarManager", "sensor") ?: error("CarSensor manager missing")
         supported = (invoke(next, "getSupportedSensors") as IntArray).toSet()
-        check(listOf(ZeekrVehicleData.SPEED, ZeekrVehicleData.GEAR, ZeekrVehicleData.BATTERY, ZeekrVehicleData.RANGE).any { it in supported }) { "Vehicle sensors unsupported" }
-        val type = Class.forName("android.car.hardware.CarSensorManager\$OnSensorChangedListener")
-        val observer = Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { proxy, method, args ->
-            when (method.name) {
-                "hashCode" -> System.identityHashCode(proxy)
-                "equals" -> proxy === args?.firstOrNull()
-                "toString" -> "ZeekrReadOnlyVehicleObserver"
-                else -> null // SDK owns the cache; the worker reads it without blocking iAP2/UI.
-            }
-        }
-        listener = observer
+        val targetIds = listOf(ZeekrVehicleData.SPEED, ZeekrVehicleData.GEAR, ZeekrVehicleData.BATTERY, ZeekrVehicleData.RANGE)
+        check(targetIds.any { it in supported }) { "Vehicle sensors unsupported" }
         manager = next // Retain it even when registration fails, so cleanup unregisters partial subscriptions.
-        val rate = next.javaClass.getField("SENSOR_RATE_NORMAL").getInt(null)
-        for (id in listOf(ZeekrVehicleData.SPEED, ZeekrVehicleData.GEAR, ZeekrVehicleData.BATTERY, ZeekrVehicleData.RANGE)) {
-            if (id in supported) {
-                val accepted = runCatching { invoke(next, "registerListener", observer, id, rate) == true }.getOrDefault(false)
-                if (!accepted) supported = supported - id
-            }
-        }
-        check(supported.any { it in listOf(ZeekrVehicleData.SPEED, ZeekrVehicleData.GEAR, ZeekrVehicleData.BATTERY, ZeekrVehicleData.RANGE) }) { "Vehicle subscriptions rejected" }
+        val (observer, accepted) = registerSensorListeners(next, supported, targetIds, SENSOR_RATE_NORMAL)
+        listener = observer
+        registeredIds.clear()
+        registeredIds.addAll(accepted)
+        supported = supported - (targetIds.toSet() - accepted)
+        check(accepted.isNotEmpty()) { "Vehicle subscriptions rejected" }
         return true
     }
 
@@ -259,8 +389,13 @@ internal class ReflectiveZeekrSensorClient(context: Context, private val disconn
         closed = true
         bound = false
         val current = manager
-        if (current != null && listener != null) runCatching { invoke(current, "unregisterListener", listener!!) }
-        invoke(car, "disconnect")
+        val currentListener = listener
+        val ids = registeredIds.toList()
+        registeredIds.clear()
+        if (current != null && currentListener != null) {
+            unregisterSensorListener(current, currentListener, ids)
+        }
+        runCatching { invoke(car, "disconnect") }
         manager = null
         listener = null
     }

@@ -1,0 +1,6 @@
+<resources>
+    <string name="settings_zeekr_lyrics">同期歌詞</string>
+    <string name="settings_zeekr_lyrics_description">CarPlay の曲名、アーティスト、アルバム、再生時間を LRCLIB に送信し、歌詞を車両のメディアカードに表示します。次回接続時に適用されます。</string>
+    <string name="settings_zeekr_hud_editor">コンパクト HUD の配置を編集</string>
+    <string name="zeekr_hud_editor_hint">矢印、距離、道路名、到着予定時刻をドラッグして移動し、保存してください。</string>
+</resources>

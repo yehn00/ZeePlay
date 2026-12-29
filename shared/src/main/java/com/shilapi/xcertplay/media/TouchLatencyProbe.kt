@@ -8,6 +8,8 @@ internal object TouchLatencyProbe {
     fun onTouchSent(sentAtNs: Long, sendDurationNs: Long) {
         if (pendingTouchNs == 0L) pendingTouchNs = sentAtNs
         if (sendDurationNs > maxSendNs) maxSendNs = sendDurationNs
+        // Forwarded-rate counting for the diagnostic report; no per-event log.
+        com.shilapi.xcertplay.diagnostics.ProbeDiagnostics.touchForwarded()
     }
 
     /** Returns touch-to-frame latency for the first frame after a touch, or -1. */

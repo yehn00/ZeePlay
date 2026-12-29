@@ -14,14 +14,11 @@ class PairVerify(
 
     private var ephemeralPublicKey: ByteArray? = null
     private var clientEphemeralPublicKey: ByteArray? = null
-    // Derived from a key the peer chose, so it proves nothing until M4. It is published as sharedSecret only then.
-    private var handshakeSecret: ByteArray? = null
     private var sharedSecret: ByteArray? = null
     private var encryptionKey: ByteArray? = null
     private var keys: ControlKeys? = null
     private var verified = false
-    // Written by the control thread in M4; the connection limits and the pre-pair watchdog read it from other threads.
-    @Volatile private var controllerId: String? = null
+    private var controllerId: String? = null
 
     val isVerified: Boolean get() = verified
     val verifiedControllerId: String? get() = controllerId
@@ -49,7 +46,7 @@ class PairVerify(
         this.clientEphemeralPublicKey = clientEphemeralPublicKey
 
         val shared = AirPlayCrypto.x25519Shared(pair.privateKey, clientEphemeralPublicKey)
-        handshakeSecret = shared
+        sharedSecret = shared
         val encryptionKey = AirPlayCrypto.hkdfSha512(shared, VERIFY_ENCRYPT_SALT.asciiBytes(), VERIFY_ENCRYPT_INFO.asciiBytes())
         this.encryptionKey = encryptionKey
 
@@ -77,7 +74,7 @@ class PairVerify(
     private fun m4(tlv: Map<Int, ByteArray>): ByteArray {
         val encrypted = tlv[TYPE_ENCRYPTED_DATA]
         val encryptionKey = this.encryptionKey
-        val shared = handshakeSecret
+        val shared = sharedSecret
         val ownEphemeralPublicKey = ephemeralPublicKey
         val clientEphemeralPublicKey = this.clientEphemeralPublicKey
         if (
@@ -99,7 +96,6 @@ class PairVerify(
         val readKey = AirPlayCrypto.hkdfSha512(shared, CONTROL_SALT.asciiBytes(), CONTROL_WRITE_KEY_INFO.asciiBytes())
         val writeKey = AirPlayCrypto.hkdfSha512(shared, CONTROL_SALT.asciiBytes(), CONTROL_READ_KEY_INFO.asciiBytes())
         keys = ControlKeys(readKey, writeKey)
-        sharedSecret = shared
         verified = true
         this.controllerId = controllerId.toString(Charsets.UTF_8)
         return Tlv8Codec.encode(listOf(Tlv8Item(TYPE_STATE, byteArrayOf(4))))

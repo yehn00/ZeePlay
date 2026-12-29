@@ -1,0 +1,16 @@
+<resources>
+    <string name="settings_zeekr_rearview">Цифровое зеркало заднего вида (экспериментально)</string>
+    <string name="rearview_camera">Выбрать камеру</string>
+    <string name="rearview_display">Выбрать дополнительный экран</string>
+    <string name="rearview_stop">Остановить просмотр</string>
+    <string name="rearview_unavailable">Просмотр недоступен. Проверьте разрешение камеры и подключённые дополнительные экраны.</string>
+    <string name="rearview_enable_hint">Показывает выбранную камеру на выбранном дополнительном экране.</string>
+    <string name="rearview_crop">Обрезка изображения</string>
+    <string name="rearview_flip">Горизонтальное отражение</string>
+    <string name="rearview_flip_hint">Отражает изображение, как обычное зеркало заднего вида.</string>
+    <string name="rearview_note">Заметка об устройстве</string>
+    <string name="rearview_refresh">Обновить камеры и экраны</string>
+    <string name="rearview_camera_back">Задняя камера</string>
+    <string name="rearview_camera_front">Передняя камера</string>
+    <string name="rearview_camera_external">Внешняя камера</string>
+</resources>

@@ -56,7 +56,7 @@ object BluetoothDiagnosticSnapshot {
             else -> "UNKNOWN($stateCode)"
         }
 
-        val isEnabled = runCatching { effectiveAdapter?.isEnabled == true }.getOrDefault(false)
+        val isEnabled = com.shilapi.xcertplay.transport.BluetoothRadioCheck.isOn(effectiveAdapter)
 
         val connectPermissionStatus = if (Build.VERSION.SDK_INT >= 31) {
             if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {

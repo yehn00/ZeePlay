@@ -46,6 +46,13 @@ object CarPlayNavigationState {
 
     fun setRouteGuidanceActive(active: Boolean) { routeGuidanceActive = active }
 
+    /** Timestamp (System.currentTimeMillis) of the latest non-null [turnGuidance] update, or 0. */
+    @Volatile
+    var lastTurnGuidanceAtMillis: Long = 0L
+        private set
+
+    internal var clockMillis: () -> Long = System::currentTimeMillis
+
     /** The latest next-turn instruction (iAP2 route guidance), for HUD renderers drawn by ZeePlay. */
     @Volatile
     var turnGuidance: com.shilapi.xcertplay.hud.ClusterTurnGuidance? = null
@@ -54,6 +61,7 @@ object CarPlayNavigationState {
     fun setTurnGuidance(guidance: com.shilapi.xcertplay.hud.ClusterTurnGuidance?) {
         turnGuidance = guidance
         routeGuidanceActive = guidance != null
+        if (guidance != null) lastTurnGuidanceAtMillis = clockMillis()
     }
 
     /**
@@ -64,31 +72,9 @@ object CarPlayNavigationState {
     var hudNightMode: Boolean? = null
         private set
 
-    /**
-     * Only record the HUD appearance, sending nothing: for the main thread, ahead of a phone-wide setNightMode that
-     * re-sends the HUD appearance itself (a send here would be network I/O on the main thread).
-     */
-    fun noteHudNightMode(night: Boolean?) {
-        if (hudNightMode != night) hudNightNoted = true
-        hudNightMode = night
-    }
-
-    /** [noteHudNightMode] changed the value without sending it; the next [setHudNightMode] sends it. */
-    @Volatile private var hudNightNoted = false
-
     fun setHudNightMode(night: Boolean?) {
-        if (hudNightMode == night && !hudNightNoted) return
-        hudNightNoted = false
+        if (hudNightMode == night) return
         hudNightMode = night
-        for (session in hudSessions) session.applyHudNightMode()
-    }
-
-    /**
-     * Send the HUD screens' appearance again (Zeekr): set right with showUI, the iPhone sometimes still drew
-     * the first HUD map of a session in the phone-wide (light) appearance.
-     */
-    fun reapplyHudNightMode() {
-        if (hudNightMode == null) return
         for (session in hudSessions) session.applyHudNightMode()
     }
 
@@ -149,8 +135,18 @@ object CarPlayNavigationState {
 
     fun hasSession(screen: HudScreen): Boolean = hudSessions.any { it.hasHudScreen(screen) }
 
+    val hudSessionCount: Int get() = hudSessions.size
+
+    fun lastModesDiagnostic(): String? = lastModesSummary
+
     fun register(session: HudScreenHost) { hudSessions.add(session) }
     fun unregister(session: HudScreenHost) { hudSessions.remove(session) }
 
-    fun reset() { phoneOwnsGuidance = false; routeGuidanceActive = false; turnGuidance = null; lastModesSummary = null }
+    fun reset() {
+        phoneOwnsGuidance = false
+        routeGuidanceActive = false
+        turnGuidance = null
+        lastTurnGuidanceAtMillis = 0L
+        lastModesSummary = null
+    }
 }

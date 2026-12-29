@@ -26,6 +26,13 @@ class CarPlayCallControlsOptInTest {
 
     @Test fun newCallKeysCannotConsumeOrSendAnythingWithoutOptIn() {
         val controller = mock(CarPlayController::class.java)
+        if (com.shilapi.xcertplay.SharedEdition.ZEEKR) {
+            // Zeekr builds default the opt-in on: their wheel's call keys are the only way to
+            // answer a CarPlay call there, so the off-by-default premise does not apply.
+            assertTrue(CarPlayCallKeys.onKey(app, 313, true, controller))
+            assertTrue(CarPlayCallKeys.onKey(app, 313, false, controller))
+            return
+        }
         for (code in listOf(313, 314, 309)) {
             assertFalse(CarPlayCallKeys.onKey(app, code, true, controller))
             assertFalse(CarPlayCallKeys.onKey(app, code, false, controller))

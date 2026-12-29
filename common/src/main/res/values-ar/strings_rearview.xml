@@ -1,0 +1,16 @@
+<resources>
+    <string name="settings_zeekr_rearview">مرآة الرؤية الخلفية الرقمية (تجريبي)</string>
+    <string name="rearview_camera">اختيار الكاميرا</string>
+    <string name="rearview_display">اختيار الشاشة الثانوية</string>
+    <string name="rearview_stop">إيقاف المعاينة</string>
+    <string name="rearview_unavailable">المعاينة غير متاحة. تحقق من إذن الكاميرا والشاشات الثانوية المتصلة.</string>
+    <string name="rearview_enable_hint">اعرض الكاميرا المختارة على الشاشة الثانوية المختارة.</string>
+    <string name="rearview_crop">اقتصاص الصورة</string>
+    <string name="rearview_flip">عكس الصورة أفقياً</string>
+    <string name="rearview_flip_hint">اعكس الصورة كما في مرآة الرؤية الخلفية التقليدية.</string>
+    <string name="rearview_note">ملاحظة الجهاز</string>
+    <string name="rearview_refresh">تحديث الكاميرات والشاشات</string>
+    <string name="rearview_camera_back">الكاميرا الخلفية</string>
+    <string name="rearview_camera_front">الكاميرا الأمامية</string>
+    <string name="rearview_camera_external">كاميرا خارجية</string>
+</resources>

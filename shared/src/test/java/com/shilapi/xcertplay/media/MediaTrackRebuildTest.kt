@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay.media
 
 import android.content.Context
+import android.media.AudioFormat as AndroidAudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import com.shilapi.xcertplay.airplay.AudioCodecKind
@@ -58,10 +59,12 @@ class MediaTrackRebuildTest {
         CarTrack.reset()
     }
 
-    private fun renderer(audioType: String): Any = AndroidMediaSink::class.java
+    private fun renderer(audioType: String, spatialMask: Int? = null): Any = AndroidMediaSink::class.java
         .getDeclaredMethod("audioRenderer", AudioStreamId::class.java, AudioFormat::class.java)
         .apply { isAccessible = true }
-        .invoke(sink, AudioStreamId(100, audioType), AudioFormat(AudioCodecKind.LPCM, 48_000, 2, 100, audioType))!!
+        .invoke(sink, AudioStreamId(if (spatialMask == null) 100 else 103, audioType),
+            AudioFormat(AudioCodecKind.LPCM, 48_000, spatialMask?.countOneBits() ?: 2,
+                if (spatialMask == null) 100 else 96, audioType, spatialChannelMask = spatialMask))!!
         .also { created ->
             val clock: () -> Long = { nowNs }
             field("nanoTime").set(created, clock)
@@ -99,6 +102,47 @@ class MediaTrackRebuildTest {
 
     private fun stallLines() = reports.filter { it.startsWith("Audio: car is not consuming") }
     private fun track(index: Int) = CarTrack.tracks[index]
+
+    @Test fun apacFallsBackToStereoIfTheCarRefusesTheMultichannelMask() {
+        renderer = renderer("media", AndroidAudioFormat.CHANNEL_OUT_5POINT1)
+        CarTrack.rejectedMask = AndroidAudioFormat.CHANNEL_OUT_5POINT1
+        call("preparePcmTrack")
+        writeApac()
+        assertEquals(1, CarTrack.tracks.size)
+        assertStereoFold(track(0))
+    }
+
+    @Test
+    @Config(sdk = [33]) // Older AudioTrack shadows reject the multichannel format during construction.
+    fun apacReplacesARejectedTrackAndWritesTheSamePacketInStereo() {
+        renderer = renderer("media", AndroidAudioFormat.CHANNEL_OUT_5POINT1)
+        call("preparePcmTrack")
+        assertNull(get("apacStereoFold"))
+        CarTrack.refuseWriteOnTrack = 0
+        writeApac()
+        assertEquals(2, CarTrack.tracks.size)
+        assertTrue(track(0).released)
+        assertStereoFold(track(1))
+    }
+
+    private fun writeApac() {
+        CarTrack.captureWrites = true
+        val rtp = java.nio.ByteBuffer.allocate(12 + 960 * 12)
+        rtp.position(12)
+        repeat(960) {
+            for (sample in listOf(1000, -1000, 2000, 32000, 4000, -4000)) rtp.putShort(sample.toShort())
+        }
+        type.getDeclaredMethod("writeLpcm", ByteArray::class.java).apply { isAccessible = true }
+            .invoke(renderer, rtp.array())
+    }
+
+    private fun assertStereoFold(track: CarTrack) {
+        val tail = java.nio.ByteBuffer.wrap(checkNotNull(track.lastWrite)).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(960L, track.written)
+        assertEquals(2172, tail.getShort(tail.limit() - 4).toInt())
+        assertEquals(-1000, tail.getShort(tail.limit() - 2).toInt())
+        assertTrue(reports.any { it == "APAC: 6-channel output rejected; folding to stereo" })
+    }
 
     @Test fun aTrackThatNeverStartsIsRebuiltOnceAndTheNewOnePlays() {
         CarTrack.consumes = { it > 0 }
@@ -463,10 +507,7 @@ class MediaTrackRebuildTest {
         assertTrue(stallLines().all { it.endsWith("rebuilding the track once") })
     }
 
-    /**
-     * A track that holds half a second and, when the car takes audio, plays 20 ms for each packet written. A start the
-     * car refuses ([startAccepted]) leaves it PLAYING for Java but inactive, until a later play() is accepted.
-     */
+    /** A track that holds half a second and, when the car takes audio, plays 20 ms for each packet written. */
     @Implements(AudioTrack::class)
     class CarTrack {
         @RealObject private lateinit var track: AudioTrack
@@ -474,8 +515,7 @@ class MediaTrackRebuildTest {
         @Volatile var written = 0L
         @Volatile var released = false
         @Volatile var playing = false
-        @Volatile var active = false
-        @Volatile var plays = 0
+        var lastWrite: ByteArray? = null
         val volumes = mutableListOf<Float>()
         private val index: Int by lazy { synchronized(tracks) { if (this !in tracks) tracks.add(this); tracks.indexOf(this) } }
 
@@ -491,20 +531,17 @@ class MediaTrackRebuildTest {
         @Implementation fun getPlayState() = if (playing) AudioTrack.PLAYSTATE_PLAYING else AudioTrack.PLAYSTATE_PAUSED
         @Implementation fun setPlaybackRate(rate: Int) = AudioTrack.SUCCESS
         @Implementation fun setStereoVolume(left: Float, right: Float): Int { volumes.add(left); return AudioTrack.SUCCESS }
-        @Implementation fun play() {
-            plays++
-            playing = true
-            if (!active) active = startAccepted(index)
-        }
+        @Implementation fun play() { playing = true }
         @Implementation fun pause() {
             check(!pauseFails)
-            synchronized(this) { playing = false; active = false; (this as Object).notifyAll() }
+            synchronized(this) { playing = false; (this as Object).notifyAll() }
         }
         @Implementation fun flush() { head = 0; written = 0L }
-        @Implementation fun release() { released = true; playing = false; active = false }
+        @Implementation fun release() { released = true; playing = false }
         @Implementation fun write(bytes: ByteArray, offset: Int, size: Int, mode: Int): Int = synchronized(this) {
             val position = index
-            if (playing && active && consumes(position)) head = minOf(written, head + PACKET_FRAMES.toLong()).toInt()
+            if (position == refuseWriteOnTrack) return@synchronized AudioTrack.ERROR_BAD_VALUE
+            if (playing && consumes(position)) head = minOf(written, head + PACKET_FRAMES.toLong()).toInt()
             var room = CAPACITY_FRAMES - (written - head).toInt()
             if (room <= 0 && blockWhenFull && playing) {
                 onBlocked()
@@ -513,6 +550,7 @@ class MediaTrackRebuildTest {
             }
             val frames = minOf(room, size / 4)
             if (frames == 0) onRefused()
+            if (captureWrites) lastWrite = bytes.copyOfRange(offset, offset + frames * 4)
             written += frames
             frames * 4
         }
@@ -522,8 +560,6 @@ class MediaTrackRebuildTest {
             val tracks = CopyOnWriteArrayList<CarTrack>()
             /** Whether the car plays the track that was built at this position. */
             @Volatile var consumes: (Int) -> Boolean = { true }
-            /** Whether the car accepts a start of the track built at this position, as it does with media focus. */
-            @Volatile var startAccepted: (Int) -> Boolean = { true }
             @Volatile var blockWhenFull = false
             @Volatile var onBlocked: () -> Unit = {}
             var minBufferSize = 4096
@@ -531,24 +567,29 @@ class MediaTrackRebuildTest {
             var onRefused: () -> Unit = {}
             /** Whether a track that is not built yet fails to initialize, so AudioTrack.Builder.build() throws. */
             var refuseBuild = false
+            var rejectedMask: Int? = null
+            var refuseWriteOnTrack: Int? = null
+            var captureWrites = false
             var pauseFails = false
 
             fun reset() {
                 tracks.clear()
                 consumes = { true }
-                startAccepted = { true }
                 blockWhenFull = false
                 onBlocked = {}
                 minBufferSize = 4096
                 onMinBufferSize = {}
                 onRefused = {}
                 refuseBuild = false
+                rejectedMask = null
+                refuseWriteOnTrack = null
+                captureWrites = false
                 pauseFails = false
             }
 
             @JvmStatic @Implementation fun getMinBufferSize(rate: Int, channels: Int, format: Int): Int {
                 onMinBufferSize()
-                return minBufferSize
+                return if (channels == rejectedMask) AudioTrack.ERROR_BAD_VALUE else minBufferSize
             }
         }
     }

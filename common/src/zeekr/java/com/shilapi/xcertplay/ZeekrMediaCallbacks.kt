@@ -10,6 +10,7 @@ import com.shilapi.xcertplay.airplay.CarPlayMediaButton
 import com.shilapi.xcertplay.media.CarPlayNowPlaying
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Binder/worker callbacks must not operate the car video player's views off the main thread. */
 internal fun dispatchZeekrMediaCommand(handler: Handler, current: () -> Boolean, send: () -> Boolean): Boolean {
@@ -44,6 +45,15 @@ internal fun createZeekrSelectionEndpoint(selected: (Int, Int) -> Boolean): IBin
         true
     }
 
+private val playlistCalls = AtomicInteger()
+private val contentListCalls = AtomicInteger()
+
+/** Playlist/content-list probes: count calls (logged at 1 and every 50th), still answer null. */
+private fun noteListCall(code: Int, counter: AtomicInteger) {
+    val calls = counter.incrementAndGet()
+    if (calls == 1 || calls % 50 == 0) WheelKeyLog.note("media list: code$code calls=$calls")
+}
+
 internal fun createZeekrMusicClient(
     packageName: String,
     active: () -> Boolean,
@@ -51,20 +61,30 @@ internal fun createZeekrMusicClient(
     progress: () -> Long,
     command: (Int) -> Boolean,
     focusLost: () -> Unit,
+    log: (String) -> Unit = {},
 ): IBinder = ZeekrCallbackBinder(ZeekrMediaProtocol.CLIENT) { code, data, reply ->
     fun result(value: Boolean) { reply?.writeNoException(); reply?.writeInt(if (value) 1 else 0) }
-    fun send(index: Int) = active() && command(index)
+    fun send(index: Int): Boolean {
+        val accepted = active() && command(index)
+        log("music client command=$index accepted=$accepted")
+        return accepted
+    }
     when (code) {
         1 -> result(send(CarPlayMediaButton.PLAY))
         2 -> result(send(CarPlayMediaButton.PAUSE))
         3 -> result(send(CarPlayMediaButton.NEXT))
         4 -> result(send(CarPlayMediaButton.PREVIOUS))
-        8 -> result(data.readInt() == ZeekrMediaProtocol.SOURCE && send(CarPlayMediaButton.PLAY))
+        8 -> {
+            // Shipped 8295 client ignores the payload here; some firmware sends the source
+            // without an int. Only a present, different source is refused.
+            val requested = if (data.dataAvail() >= 4) data.readInt() else null
+            result((requested == null || requested == ZeekrMediaProtocol.SOURCE) && send(CarPlayMediaButton.PLAY))
+        }
         10 -> { reply?.writeNoException(); reply?.writeStrongBinder(if (active()) info() else null) }
         11 -> { reply?.writeNoException(); reply?.writeIntArray(if (active()) intArrayOf(ZeekrMediaProtocol.SOURCE) else intArrayOf()) }
         12 -> { reply?.writeNoException(); reply?.writeInt(if (active()) ZeekrMediaProtocol.SOURCE else 0) }
         13 -> { reply?.writeNoException(); reply?.writeLong(if (active()) progress() else 0L) }
-        14 -> { data.readInt(); reply?.writeNoException(); reply?.writeInt(-1) } // null playlist
+        14 -> { noteListCall(14, playlistCalls); data.readInt(); reply?.writeNoException(); reply?.writeInt(-1) } // null playlist
         25 -> {
             val selected = data.readString()
             // An empty focus owner can be a service reset, not an explicit source switch.
@@ -82,12 +102,15 @@ internal fun createZeekrMusicClient(
                 43 -> CarPlayMediaButton.NEXT
                 else -> CarPlayMediaButton.PREVIOUS
             }
-            result(display == 0 && send(key))
+            // The shipped 8295 client forwards these regardless of the display field; this is
+            // the vehicle-control path (steering wheel / media card) for the selected source.
+            log("music control code=$code display=$display")
+            result(send(key))
         }
         // Unsupported controls must not claim success (seek, collect, loop, downloads, catalog).
         5, 6, 7, 9, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27,
         30, 31, 32, 36, 37, 38, 39, 40, 45, 46, 47, 48, 50 -> result(false)
-        28 -> { reply?.writeNoException(); reply?.writeInt(-1) } // null content list
+        28 -> { noteListCall(28, contentListCalls); reply?.writeNoException(); reply?.writeInt(-1) } // null content list
         29 -> { reply?.writeNoException(); reply?.writeInt(0) } // null Parcelable
         33, 34, 35, 49 -> reply?.writeNoException()
         else -> return@ZeekrCallbackBinder false
@@ -101,6 +124,9 @@ internal fun createZeekrPlaybackInfo(
     artwork: () -> Uri?,
     launch: (Int) -> PendingIntent?,
     available: () -> Boolean = { true },
+    lyrics: () -> String = { "" },
+    lyricLine: () -> String = { "" },
+    positionMillis: () -> Long = { snapshot().elapsedMillis ?: 0L },
 ): IBinder = ZeekrCallbackBinder(ZeekrMediaProtocol.INFO) { code, data, reply ->
     if (code !in 1..54 || reply == null) return@ZeekrCallbackBinder false
     val info = snapshot()
@@ -115,9 +141,10 @@ internal fun createZeekrPlaybackInfo(
         2 -> reply.writeString(info.title.orEmpty())
         3 -> reply.writeString(info.artist.orEmpty())
         4 -> reply.writeString(info.album.orEmpty())
-        5, 6, 12, 14, 26, 30, 35, 37, 38, 45, 46, 52, 54 -> reply.writeString("")
-        24 -> reply.writeString(UUID.nameUUIDFromBytes(listOf(info.sourceApp, info.title, info.artist, info.album)
-            .joinToString("\u0000").toByteArray(Charsets.UTF_8)).toString())
+        5, 6, 26, 30, 35, 37, 38, 45, 46, 52, 54 -> reply.writeString("")
+        12 -> reply.writeString(if (available()) lyrics() else "")
+        14 -> reply.writeString(if (available()) lyricLine() else "")
+        24 -> reply.writeString(zeekrTrackId(info))
         7 -> reply.writeLong(info.durationMillis ?: 0L)
         9 -> reply.writeInt(ZeekrMediaProtocol.SOURCE)
         10, 13, 15, 17 -> reply.writeInt(0) // optional URI
@@ -131,10 +158,14 @@ internal fun createZeekrPlaybackInfo(
         27 -> reply.writeString(packageName)
         29 -> reply.writeInt(1) // play/pause VR controls
         31, 32 -> reply.writeInt(-1)
-        42 -> reply.writeLong(info.elapsedMillis ?: 0L)
+        42 -> reply.writeLong(if (available()) positionMillis() else 0L)
         43 -> reply.writeInt(1) // music category
         47 -> reply.writeInt(7) // SDK default transport controls
         else -> reply.writeInt(0) // capabilities/visibility off; no seek, loop, collect or downloads
     }
     true
 }
+
+internal fun zeekrTrackId(info: CarPlayNowPlaying): String =
+    UUID.nameUUIDFromBytes(listOf(info.sourceApp, info.title, info.artist, info.album)
+        .joinToString("\u0000").toByteArray(Charsets.UTF_8)).toString()

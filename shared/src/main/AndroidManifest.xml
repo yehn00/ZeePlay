@@ -6,10 +6,6 @@
         android:protectionLevel="signature" />
     <uses-permission android:name="${applicationId}.USB_PERMISSION_RESULT" />
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- WifiManager.WifiLock for the opt-in Wi-Fi performance hints (Advanced → Connection (experimental));
-         no CPU wake lock is taken. A normal permission, no prompt; the app already had it through WorkManager
-         and ExoPlayer. -->
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
@@ -17,6 +13,7 @@
     <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission
         android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
@@ -70,6 +67,14 @@
             android:name="com.shilapi.xcertplay.network.CarPlayVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:exported="false" />
+
+        <!-- Zeekr media-centre binding for the whole CarPlay session. Declared here so
+             lint can see the foregroundServiceType; the application manifest carries
+             the same component with the same attributes. -->
+        <service
+            android:name="com.shilapi.xcertplay.media.ZeekrMediaCentreService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
 
         <!-- Only Telecom can bind it; it carries no UI or audio, see PhoneAudioRoute. -->
         <service

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_show_diagnostic_qr">显示诊断二维码</string>
+    <string name="settings_diag_qr_caption">离线诊断快照（%1$d 字节，纠错 M，裁剪级别 %2$d）。用手机相机或微信扫码即可复制纯文本。</string>
+    <string name="settings_diag_summary_app">应用：%1$s %2$s (%3$d) · 设备：%4$s · API %5$d</string>
+    <string name="settings_diag_summary_conn">连接：%1$s（%2$s）· 流 main=%3$d card=%4$d map=%5$d</string>
+    <string name="settings_diag_summary_display_hit">HUD 屏幕：id=%1$d（%2$d×%3$d，命中 %4$s，总计 %5$d）</string>
+    <string name="settings_diag_summary_display_unclassified">HUD 屏幕：未自动选中（总计 %1$d；发现未归类投影屏 id=%2$d %3$d×%4$d）</string>
+    <string name="settings_diag_summary_display_none">HUD 屏幕：未检测到可用屏（总计 %1$d）</string>
+    <string name="settings_diag_summary_hab">HAB：支持=%1$d（%2$s）· 已打开=%3$d · 熔断=%4$d</string>
+    <string name="settings_diag_summary_ecarx">ECARX：car=%1$d fn=%2$d dim=%3$s navi=%4$d · 支持度=[%5$s,%6$s]</string>
+    <string name="settings_diag_summary_err">最近异常：%1$s</string>
+    <string name="settings_diag_summary_none">无</string>
+    <string name="settings_hud_self_test">HUD 自检</string>
+    <string name="settings_hud_self_test_select">选择要测试的屏幕。非主屏先显示 A（2 秒，不请求投影），再显示 B（4 秒，启用投影）；D0 仅在应用内显示测试卡 3 秒。</string>
+    <string name="settings_hud_self_test_start">开始</string>
+    <string name="settings_hud_self_test_none_selected">请至少选择一块屏幕</string>
+    <string name="settings_hud_self_test_busy">HUD 自检正在运行</string>
+    <string name="settings_hud_self_test_question">你在哪里看到了测试卡？</string>
+    <string name="settings_hud_self_test_phase_question">你看到的是哪张卡？</string>
+    <string name="settings_hud_self_test_phase_a">仅 A</string>
+    <string name="settings_hud_self_test_phase_b">仅 B</string>
+    <string name="settings_hud_self_test_phase_ab">A 和 B 都看到</string>
+    <string name="settings_hud_self_test_seen_none">都没看到</string>
+    <string name="settings_hud_self_test_seen_other">其他屏（填写 id）</string>
+    <string name="settings_hud_self_test_other_hint">屏幕 id</string>
+    <string name="settings_hud_self_test_invalid_other">请输入有效的屏幕 id</string>
+    <string name="settings_hud_self_test_result_title">HUD 自检结果</string>
+    <string name="settings_hud_self_test_result_message">VERDICT: %1$s\n\n%2$s</string>
+    <string name="settings_hud_self_test_d0_label">D0（主屏，仅确认卡片样式）</string>
+    <string name="settings_hud_self_test_display">D%1$d  %2$d×%3$d  f=0x%4$s  %5$s</string>
+    <string name="settings_diag_summary_self">HUD 自检：%1$s</string>
+</resources>

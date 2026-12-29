@@ -29,8 +29,6 @@ class LocationReportingSettingsTest {
 
     @Before fun setUp() {
         shadowOf(context).denyPermissions(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-        // The toggle tests start from off; the edition default is checked on its own below.
-        AirPlayPersistence.saveLocationReportingEnabled(context, false)
     }
 
     @After fun tearDown() {
@@ -39,14 +37,10 @@ class LocationReportingSettingsTest {
     }
 
     @Test fun currentSettingsExposeLocationSwitchWithDefaultOff() {
-        context.getSharedPreferences("xcertplay_airplay", android.content.Context.MODE_PRIVATE).edit()
-            .remove("location_reporting_enabled").commit()
-        // Off by default; the Zeekr edition sends the car's GPS to the iPhone by default.
-        val expected = com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR
-        assertEquals(expected, AirPlayPersistence.loadLocationReportingEnabled(context))
         openSettings()
 
-        assertEquals(expected, locationSwitch().isChecked)
+        assertFalse(locationSwitch().isChecked)
+        assertFalse(AirPlayPersistence.loadLocationReportingEnabled(context))
     }
 
     @Test fun grantedSettingSurvivesRecreationAndCanBeDisabled() {

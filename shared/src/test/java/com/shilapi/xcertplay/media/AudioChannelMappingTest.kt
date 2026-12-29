@@ -78,6 +78,22 @@ class AudioChannelMappingTest {
     }
 
     @Test
+    fun zcarplayAudioTypeAliasesMapToTheSameChannels() {
+        for (type in listOf("navigation", "guidance")) {
+            assertEquals(AudioChannel.NAVIGATION, AudioChannelMapper.map(type, 100, AudioChannelMappingMode.MOBILE_COMPATIBLE).channel)
+            assertEquals(AudioChannel.NAVIGATION, AudioChannelMapper.map(type, 100, AudioChannelMappingMode.AUTOMOTIVE_BUS).channel)
+        }
+        for (type in listOf("phone", "phonecall", "ringtone")) {
+            assertEquals(AudioChannel.PHONE, AudioChannelMapper.map(type, 100, AudioChannelMappingMode.MOBILE_COMPATIBLE).channel)
+            assertEquals(AudioChannel.PHONE, AudioChannelMapper.map(type, 100, AudioChannelMappingMode.AUTOMOTIVE_BUS).channel)
+        }
+        for (type in listOf("siri", "assistant", "speech_recognition")) {
+            assertEquals(AudioChannel.ASSISTANT, AudioChannelMapper.map(type, 100, AudioChannelMappingMode.MOBILE_COMPATIBLE).channel)
+            assertEquals(AudioChannel.ASSISTANT, AudioChannelMapper.map(type, 100, AudioChannelMappingMode.AUTOMOTIVE_BUS).channel)
+        }
+    }
+
+    @Test
     fun unknownTypesKeepTheMainHighAudioFallback() {
         assertMapped(
             mode = AudioChannelMappingMode.MOBILE_COMPATIBLE,

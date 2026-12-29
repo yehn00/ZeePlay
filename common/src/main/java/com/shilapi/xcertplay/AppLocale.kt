@@ -28,9 +28,8 @@ object AppLocale {
     const val TURKISH = "tr"
     const val VIETNAMESE = "vi"
     const val FRENCH = "fr"
-    const val PORTUGUESE_BR = "pt-BR"
 
-    val ALL = listOf(SYSTEM, ENGLISH, SIMPLIFIED_CHINESE, TRADITIONAL_CHINESE, ARABIC, RUSSIAN, SPANISH, UKRAINIAN, JAPANESE, KOREAN, ITALIAN, TURKISH, VIETNAMESE, FRENCH, PORTUGUESE_BR)
+    val ALL = listOf(SYSTEM, ENGLISH, SIMPLIFIED_CHINESE, TRADITIONAL_CHINESE, ARABIC, RUSSIAN, SPANISH, UKRAINIAN, JAPANESE, KOREAN, ITALIAN, TURKISH, VIETNAMESE, FRENCH)
 
     private const val PREFS = "diplay"
     private const val KEY_LANGUAGE = "app_language"
@@ -42,7 +41,6 @@ object AppLocale {
             val locales = context.getSystemService(LocaleManager::class.java).applicationLocales
             if (locales.isEmpty) return SYSTEM
             val selected = locales[0]
-            if (selected.language == "pt") return PORTUGUESE_BR
             if (selected.language != "zh") return selected.language
             // An explicit BCP 47 script is more specific than the region's usual script.
             return when (selected.script) {
@@ -150,7 +148,6 @@ object AppLocale {
         TURKISH -> "Türkçe"
         VIETNAMESE -> "Tiếng Việt"
         FRENCH -> "Français"
-        PORTUGUESE_BR -> "Português (Brasil)"
         else -> language
     }
 
@@ -168,7 +165,6 @@ object AppLocale {
         TURKISH -> Locale("tr")
         VIETNAMESE -> Locale("vi")
         FRENCH -> Locale.FRENCH
-        PORTUGUESE_BR -> Locale("pt", "BR")
         else -> null
     }
 }

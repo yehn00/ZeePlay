@@ -9,8 +9,11 @@ internal data class UpdateRelease(
     val apkName: String,
     val apkUrl: String,
     val checksumsUrl: String,
-    /** A short plain-text summary from [UpdateReleaseNotes], never the release's whole Markdown body. */
-    val releaseNotes: String = "",
+    /**
+     * True when the APK cannot be fetched in-app (password-protected Lanzou CDN) and the system
+     * browser must open the file page instead; the in-app download path is skipped for it.
+     */
+    val browserDownload: Boolean = false,
 )
 
 internal object UpdateCatalog {
@@ -47,11 +50,7 @@ internal object UpdateCatalog {
                 if (name.equals(CHECKSUMS_FILE, ignoreCase = true)) checksumsUrl = url
             }
             if (apkUrl.isEmpty() || checksumsUrl.isEmpty()) continue
-            val tagName = release.optString("tag_name")
-            if (tagName.isBlank()) continue
-            // A release without a description has a JSON null body, which optString would turn into "null".
-            val body = if (release.isNull("body")) "" else release.optString("body")
-            return UpdateRelease(tagName, apkName, apkUrl, checksumsUrl, UpdateReleaseNotes.summary(body))
+            return UpdateRelease(release.optString("tag_name"), apkName, apkUrl, checksumsUrl)
         }
         return null
     }

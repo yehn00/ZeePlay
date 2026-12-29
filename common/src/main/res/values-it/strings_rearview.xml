@@ -1,0 +1,16 @@
+<resources>
+    <string name="settings_zeekr_rearview">Specchietto retrovisore digitale (sperimentale)</string>
+    <string name="rearview_camera">Scegli fotocamera</string>
+    <string name="rearview_display">Scegli schermo secondario</string>
+    <string name="rearview_stop">Interrompi anteprima</string>
+    <string name="rearview_unavailable">Anteprima non disponibile. Verifica il permesso della fotocamera e gli schermi secondari collegati.</string>
+    <string name="rearview_enable_hint">Mostra la fotocamera selezionata sullo schermo secondario scelto.</string>
+    <string name="rearview_crop">Ritaglio immagine</string>
+    <string name="rearview_flip">Specchio orizzontale</string>
+    <string name="rearview_flip_hint">Ribalta l’immagine come uno specchietto tradizionale.</string>
+    <string name="rearview_note">Nota del dispositivo</string>
+    <string name="rearview_refresh">Aggiorna fotocamere e schermi</string>
+    <string name="rearview_camera_back">Fotocamera posteriore</string>
+    <string name="rearview_camera_front">Fotocamera anteriore</string>
+    <string name="rearview_camera_external">Fotocamera esterna</string>
+</resources>

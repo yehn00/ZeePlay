@@ -51,7 +51,7 @@ class UsbReadQueueCompatibilityTest {
         val ncm = ncm(diagnostics::add)
         try { assertEquals(payload.size, readChunk(ncm)) } finally { ncm.close() }
         assertEquals(listOf(32_768), UsbQueueReplay.sizes)
-        assertEquals(listOf(NcmUsbBridge.resyncTotals(0, 0, payload.size.toLong())), diagnostics)
+        assertTrue(diagnostics.isEmpty())
     }
 
     @Test fun usbmuxExplicitRejectionRetriesAndRetainsSmallerSuccessfulSize() {
@@ -177,8 +177,7 @@ class UsbReadQueueCompatibilityTest {
     }
 
     private fun checkFallbackDiagnostic(diagnostics: List<String>, pipe: String, firstBytes: Int) {
-        // A closed NCM bridge also writes its resync totals.
-        val diagnostic = diagnostics.filterNot { it.startsWith("NCM bulk-in resync totals ") }.single()
+        val diagnostic = diagnostics.single()
         assertTrue(diagnostic.startsWith("$pipe read queue compatibility fallback "))
         assertTrue(diagnostic.contains("api=28"))
         assertTrue(diagnostic.contains("endpoint=0x85(direction=128,type=2,maxPacket=512)"))

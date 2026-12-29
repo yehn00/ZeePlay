@@ -2,6 +2,21 @@ package com.shilapi.xcertplay.media
 
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import com.shilapi.xcertplay.airplay.DolbyBufferedFormats
+
+/** System components only; this does not import ZkPlay's separate decoder package. */
+object DolbyAudioSupport {
+    val bufferedFormats: List<Int> by lazy {
+        runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            DolbyBufferedFormats.decoderInputs.mapNotNull { (index, input) ->
+                val (codec, channels) = input
+                val format = MediaFormat.createAudioFormat(checkNotNull(codec.dolbyMime), 48_000, channels)
+                index.takeIf { list.findDecoderForFormat(format) != null }
+            }
+        }.getOrDefault(emptyList())
+    }
+}
 
 /** Cached off the UI thread. An advertised component is a candidate, not proof it can start. */
 internal object AudioDecoderInventory {

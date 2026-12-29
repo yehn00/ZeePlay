@@ -1,0 +1,16 @@
+<resources>
+    <string name="settings_zeekr_rearview">디지털 룸미러 (실험 기능)</string>
+    <string name="rearview_camera">카메라 선택</string>
+    <string name="rearview_display">보조 화면 선택</string>
+    <string name="rearview_stop">미리보기 중지</string>
+    <string name="rearview_unavailable">미리보기를 사용할 수 없습니다. 카메라 권한과 연결된 보조 화면을 확인하세요.</string>
+    <string name="rearview_enable_hint">선택한 카메라 영상을 보조 화면에 표시합니다.</string>
+    <string name="rearview_crop">영상 자르기</string>
+    <string name="rearview_flip">좌우 반전</string>
+    <string name="rearview_flip_hint">일반 룸미러처럼 영상의 좌우를 반전합니다.</string>
+    <string name="rearview_note">기기 메모</string>
+    <string name="rearview_refresh">카메라와 화면 새로고침</string>
+    <string name="rearview_camera_back">후방 카메라</string>
+    <string name="rearview_camera_front">전방 카메라</string>
+    <string name="rearview_camera_external">외장 카메라</string>
+</resources>

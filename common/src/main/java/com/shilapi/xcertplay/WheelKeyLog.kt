@@ -43,11 +43,14 @@ internal object WheelKeyLog {
     @Volatile var mirror: ((String) -> Unit)? = null
 
     /** A line the service also writes to logcat. */
-    @Synchronized
     fun note(message: String, nowMillis: Long = System.currentTimeMillis()) {
-        add(message, nowMillis)
+        synchronized(this) {
+            add(message, nowMillis)
+        }
+        DiagnosticLogBuffer.recordWheelNote(message, nowMillis)
         if (!message.startsWith("Ecarx HUD: push") && !message.startsWith("Ecarx HUD: tla")) {
-            runCatching { mirror?.invoke(message) }
+            val targetMirror = mirror
+            runCatching { targetMirror?.invoke(message) }
         }
     }
 

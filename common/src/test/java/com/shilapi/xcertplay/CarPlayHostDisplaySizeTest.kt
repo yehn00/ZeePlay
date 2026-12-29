@@ -10,6 +10,9 @@ import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Switch
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.shilapi.xcertplay.airplay.*
 import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.media.AndroidMediaSink
@@ -508,6 +511,113 @@ class CarPlayHostDisplaySizeTest {
         }
     }
 
+    @Test fun carPlayDefaultsToHidingOnlyTheTopBarOnZeekrIncludingInSplitScreen() {
+        val zeekr = com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR
+        activity.getSharedPreferences("xcertplay_airplay", android.content.Context.MODE_PRIVATE)
+            .edit().remove("hide_top_bar").remove("hide_bottom_bar").commit()
+        invoke("loadPersistedSettings")
+        invoke("applyFullscreenMode")
+        assertWindowBars(true, !zeekr)
+
+        shadowOf(activity).setInMultiWindowMode(true)
+        invoke("applyFullscreenMode")
+        assertWindowBars(zeekr, false)
+
+        AirPlayPersistence.saveHideTopBar(activity, false)
+        invoke("loadPersistedSettings")
+        invoke("applyFullscreenMode")
+        assertWindowBars(false, false)
+    }
+
+    @Test fun zeekrRootLeavesSystemInsetsToTheWindowLikeZCarPlay() {
+        org.junit.Assume.assumeTrue(com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
+        setField("hideTopBar", true)
+        setField("hideBottomBar", false)
+        val root = invoke("buildContentView") as View
+        val insets = WindowInsetsCompat.Builder()
+            .setInsets(WindowInsetsCompat.Type.statusBars(), Insets.of(0, 32, 0, 0))
+            .setInsets(WindowInsetsCompat.Type.navigationBars(), Insets.of(0, 0, 0, 56))
+            .build()
+
+        ViewCompat.dispatchApplyWindowInsets(root, insets)
+        assertEquals(0, root.paddingTop)
+        assertEquals(0, root.paddingBottom)
+
+        setField("hideBottomBar", true)
+        ViewCompat.dispatchApplyWindowInsets(root, insets)
+        assertEquals(0, root.paddingBottom)
+        assertEquals(0xff161618.toInt(), (root.background as android.graphics.drawable.ColorDrawable).color)
+    }
+
+    @Suppress("DEPRECATION")
+    @Test fun zeekrSplitScreenUsesStandardBarsEvenWithHarmanEnabled() {
+        org.junit.Assume.assumeTrue(com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
+        setField("hideTopBar", true)
+        setField("hideBottomBar", false)
+        setField("harmanFullscreenEnabled", true)
+        invoke("applyFullscreenMode")
+
+        shadowOf(activity).setInMultiWindowMode(true)
+        invoke("applyFullscreenMode")
+        assertWindowBars(true, false)
+        assertEquals(0, activity.window.decorView.systemUiVisibility and HarmanFullscreenCompat.OEM_FULLSCREEN_BIT)
+
+        setField("hideBottomBar", true)
+        invoke("applyFullscreenMode")
+        assertWindowBars(true, true)
+
+        setField("hideTopBar", false)
+        setField("hideBottomBar", false)
+        invoke("applyFullscreenMode")
+        assertWindowBars(false, false)
+    }
+
+    @Suppress("DEPRECATION")
+    @Test fun zeekrWindowBarsUseZCarPlayDayAndNightColors() {
+        org.junit.Assume.assumeTrue(com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR)
+        for ((night, color) in listOf(false to 0xfff5f5f7.toInt(), true to 0xff0c0c0e.toInt())) {
+            setField("appNight", !night)
+            android.provider.Settings.System.putInt(activity.contentResolver,
+                "key_car_settings_display_csd_theme_type", if (night) 538247426 else 538247425)
+            invoke("applyFullscreenMode")
+            assertEquals(color, activity.window.statusBarColor)
+            assertEquals(color, activity.window.navigationBarColor)
+        }
+    }
+
+    @Test fun hudReopensAfterItsOutputBecomesUnavailable() {
+        val host = ZeekrHudHost(activity, org.mockito.Mockito.mock(AndroidMediaSink::class.java))
+        org.robolectric.util.ReflectionHelpers.setField(host, "habSupported", true)
+        ZeekrInteractionSettings.setHudEnabled(activity, true)
+        ZeekrHudSettings.setMode(activity, ZeekrHudSettings.MODE_COMPACT)
+        CarPlayNavigationState.setTurnGuidance(com.shilapi.xcertplay.hud.ClusterTurnGuidance(1, 0, 100, "Road"))
+        try {
+            mockConstruction(com.shilapi.xcertplay.hud.zeekr.ZeekrHabHudOutput::class.java) { output, _ ->
+                org.mockito.Mockito.`when`(output.start()).thenReturn(true)
+                org.mockito.Mockito.`when`(output.available).thenReturn(false)
+            }.use { outputs ->
+                fun push() = org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(host, "pushHabFrame")
+                push()
+                assertEquals(1, outputs.constructed().size)
+                push()
+                assertEquals(1, outputs.constructed().size)
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(4))
+                push()
+                assertEquals(2, outputs.constructed().size)
+            }
+        } finally {
+            CarPlayNavigationState.reset()
+        }
+    }
+
+    @Test fun resolutionAdaptationDefaultsOnForZeekrAndKeepsAnExplicitOptOut() {
+        activity.getSharedPreferences("xcertplay_airplay", android.content.Context.MODE_PRIVATE)
+            .edit().remove("adapt_pip_resolution").commit()
+        assertEquals(com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR, AirPlayPersistence.loadAdaptPipResolution(activity))
+        AirPlayPersistence.saveAdaptPipResolution(activity, false)
+        assertFalse(AirPlayPersistence.loadAdaptPipResolution(activity))
+    }
+
     @Test fun optionalTemporaryBarsRevealAndRestoreAfterFiveSecondsWithoutRenegotiatingCarPlay() {
         val display = startSession()
         setField("temporarySystemBarsEnabled", true)
@@ -557,7 +667,8 @@ class CarPlayHostDisplaySizeTest {
         assertEquals(false, invoke("showTemporarySystemBars"))
         setField("hideTopBar", true)
         setField("harmanFullscreenEnabled", true)
-        assertEquals(false, invoke("showTemporarySystemBars"))
+        assertEquals(com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR, invoke("showTemporarySystemBars"))
+        invoke("cancelTemporarySystemBars")
         setField("harmanFullscreenEnabled", false)
         setField("gestureFingerCount", 0)
         assertEquals(false, invoke("showTemporarySystemBars"))
@@ -571,7 +682,12 @@ class CarPlayHostDisplaySizeTest {
 
         invoke("applyFullscreenMode")
 
-        assertEquals(0x080e, activity.window.decorView.systemUiVisibility)
+        if (com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR) {
+            assertEquals(0, activity.window.decorView.systemUiVisibility and HarmanFullscreenCompat.OEM_FULLSCREEN_BIT)
+            assertWindowBars(false, false)
+        } else {
+            assertEquals(0x080e, activity.window.decorView.systemUiVisibility)
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -629,18 +745,6 @@ class CarPlayHostDisplaySizeTest {
         assertEquals(size(1920, 990), getField("activeDisplaySize"))
         assertNull(getField("pendingDisplaySize"))
         assertEquals(0, getField("restartGeneration"))
-    }
-
-    // Advanced → Display (experimental) remembers a split window once it is stable for a second. The same size
-    // again (onResume posts one, for example as focus moves between split-screen apps) must not cancel that save.
-    @Test fun theSameWindowSizeAgainKeepsAPendingSplitSizeSave() {
-        startSession()
-        setField("displayTransitions", true)
-        setField("splitHistoryGeneration", 7L)
-        scheduleSize(1920, 990)
-        assertEquals(7L, getField("splitHistoryGeneration"))
-        scheduleSize(700, 990)
-        assertEquals("another size still cancels it", 8L, getField("splitHistoryGeneration"))
     }
 
     @Test fun anOngoingHandshakeResetOnlyRecordsTheNewSize() {
@@ -911,27 +1015,6 @@ class CarPlayHostDisplaySizeTest {
         }
     }
 
-    @Test fun exitGivesTheCarsBluetoothMusicBackBeforeTheProcessEnds() {
-        // The delayed restore would come 20 s later, and the process is gone by then.
-        val sink = CarMusicSink.heldBySession(activity)
-        ShadowProcess.clearKilledProcesses()
-        try {
-            invoke("exitApplication")
-            // The calls are made on the main thread, so it has to run while the teardown waits for them.
-            val teardown = Thread { (getField("teardownExecutor") as PausedExecutorService).runAll() }
-            teardown.start()
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-            while (teardown.isAlive && System.nanoTime() < deadline) {
-                shadowOf(Looper.getMainLooper()).idle()
-                teardown.join(5)
-            }
-            assertEquals(listOf("setPriority 100"), sink.calls)
-            assertTrue(ShadowProcess.wasKilled(Process.myPid()))
-        } finally {
-            ShadowProcess.clearKilledProcesses()
-        }
-    }
-
     @Test @Config(sdk = [30]) fun teardownRechecksStartupPrerequisites() {
         allowStartup()
         startSession()
@@ -943,112 +1026,6 @@ class CarPlayHostDisplaySizeTest {
         assertNull(getField("controller"))
         assertNull(getField("sessionDisplay"))
         assertFalse(getField("handshakeResetInProgress") as Boolean)
-    }
-
-    // #1219, DiLink 2.0 on the car's hotspot: another app covered DiPlay and the system bars came back
-    // (1920x1080 -> 1920x952). The iPhone dropped then, and the wireless reconnect negotiated 1920x952; back in
-    // DiPlay at 1920x1080 it reconnected a second time only to change size. A start while DiPlay is not in
-    // front takes the window DiPlay last had in front.
-    @Test @Config(sdk = [30]) fun aReconnectWhileAnotherAppCoversDiPlayStartsAtItsFullWindow() {
-        allowStartup()
-        setField("activeDisplaySize", null)
-        setField("hostAppearanceResumed", true)
-        applySize(1920, 1080)
-        assertSessionSize(1920, 1080)
-
-        setField("hostAppearanceResumed", false) // another app opens over DiPlay
-        applySize(1920, 952)
-        assertEquals(1, keepLogs())
-        restart("Reconnecting after AirPlay session ended")
-        finishTeardown()
-
-        assertSessionSize(1920, 1080)
-        assertEquals(size(1920, 952), getField("activeDisplaySize"))
-        assertEquals(1, logsContaining("starting at its full window 1920x1080, not the covered 1920x952"))
-
-        setField("hostAppearanceResumed", true) // the driver comes back
-        applySize(1920, 1080)
-
-        assertSessionSize(1920, 1080)
-        assertEquals(1, getField("restartGeneration"))
-        assertFalse(getField("handshakeResetInProgress") as Boolean)
-        assertEquals(2, keepLogs())
-    }
-
-    // A size applied while DiPlay is covered is not its full window: a second reconnect, still covered, keeps it.
-    @Test @Config(sdk = [30]) fun aShrinkWhileCoveredIsNotTakenAsTheFullWindow() {
-        allowStartup()
-        setField("activeDisplaySize", null)
-        setField("hostAppearanceResumed", true)
-        applySize(1920, 1080)
-        setField("hostAppearanceResumed", false)
-        applySize(1920, 952)
-        restart("Reconnecting after AirPlay session ended")
-        finishTeardown()
-        applySize(1920, 900) // the bars change again while DiPlay is still covered
-        restart("Reconnecting after AirPlay session ended")
-        finishTeardown()
-
-        assertSessionSize(1920, 1080)
-        assertEquals(2, getField("restartGeneration"))
-    }
-
-    // Nothing waits in front: a reconnect there starts at once at the window DiPlay has.
-    @Test @Config(sdk = [30]) fun aReconnectInFrontStartsAtOnceAtTheWindowItHas() {
-        allowStartup()
-        setField("activeDisplaySize", null)
-        setField("hostAppearanceResumed", true)
-        applySize(1920, 1080)
-        applySize(1920, 952)
-        restart("Reconnecting after AirPlay session ended")
-        finishTeardown()
-
-        assertSessionSize(1920, 952)
-        assertEquals(0, logsContaining("starting at its full window"))
-    }
-
-    // A split-screen window is really that small, also while the other half has the focus (Android 9 pauses
-    // DiPlay then): with "Adapt multi-window resolution" it reconnects at its own size, as before.
-    @Test @Config(sdk = [30]) fun aPausedSplitScreenWindowReconnectsAtItsOwnSize() {
-        AirPlayPersistence.saveAdaptPipResolution(activity, true)
-        allowStartup()
-        setField("activeDisplaySize", null)
-        setField("hostAppearanceResumed", true)
-        applySize(1920, 1080)
-
-        shadowOf(activity).setInMultiWindowMode(true)
-        setField("hostAppearanceResumed", false)
-        applySize(960, 1080)
-        assertEquals(1, getField("restartGeneration"))
-        finishTeardown()
-
-        assertSessionSize(960, 1080)
-        assertEquals(0, logsContaining("starting at its full window"))
-    }
-
-    // Without a window seen in front there is nothing to take: the start uses the window DiPlay has.
-    @Test @Config(sdk = [30]) fun aWindowFirstMeasuredWhileCoveredStartsAtThatWindow() {
-        allowStartup()
-        setField("activeDisplaySize", null)
-        applySize(1920, 952)
-
-        assertSessionSize(1920, 952)
-        assertEquals(0, logsContaining("starting at its full window"))
-    }
-
-    // The screen-shape fit is measured on the window as it is on screen, so it keeps the covered window.
-    @Test @Config(sdk = [30]) fun theScreenShapeFitKeepsTheCoveredWindow() {
-        AirPlayPersistence.saveFitScreenShape(activity, true)
-        allowStartup()
-        setField("activeDisplaySize", null)
-        setField("hostAppearanceResumed", true)
-        applySize(1920, 1080)
-        setField("hostAppearanceResumed", false)
-        applySize(1920, 952)
-        restart("Reconnecting after AirPlay session ended")
-        finishTeardown()
-
-        assertSessionSize(1920, 952)
     }
 
     @Test fun initialSizeDetectionKeepsTheNormalStartupPath() {
@@ -1218,14 +1195,6 @@ class CarPlayHostDisplaySizeTest {
 
     private fun keepLogs(): Int = ShadowLog.getLogsForTag("xcertplay-usb").count {
         it.msg.contains("keeping CarPlay session")
-    }
-
-    private fun logsContaining(text: String): Int =
-        ShadowLog.getLogsForTag("xcertplay-usb").count { it.msg.contains(text) }
-
-    private fun restart(reason: String) {
-        activity.javaClass.getDeclaredMethod("restartCarPlay", String::class.java)
-            .apply { isAccessible = true }.invoke(activity, reason)
     }
 
     private fun restartLog(): String = ShadowLog.getLogsForTag("xcertplay-usb")

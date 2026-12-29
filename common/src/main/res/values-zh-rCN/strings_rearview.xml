@@ -1,0 +1,16 @@
+<resources>
+    <string name="settings_zeekr_rearview">电子后视镜（实验性）</string>
+    <string name="rearview_camera">选择摄像头</string>
+    <string name="rearview_display">选择副屏</string>
+    <string name="rearview_stop">停止预览</string>
+    <string name="rearview_unavailable">无法预览。请检查摄像头权限和已连接的副屏。</string>
+    <string name="rearview_enable_hint">将所选摄像头画面显示在所选副屏上。</string>
+    <string name="rearview_crop">画面裁切</string>
+    <string name="rearview_flip">水平镜像翻转</string>
+    <string name="rearview_flip_hint">将画面左右翻转，效果与传统后视镜一致。</string>
+    <string name="rearview_note">设备备注</string>
+    <string name="rearview_refresh">刷新摄像头和副屏</string>
+    <string name="rearview_camera_back">后置摄像头</string>
+    <string name="rearview_camera_front">前置摄像头</string>
+    <string name="rearview_camera_external">外接摄像头</string>
+</resources>

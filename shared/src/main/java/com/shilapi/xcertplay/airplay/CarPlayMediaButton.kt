@@ -36,6 +36,14 @@ object CarPlayMediaButton {
     /** BYD's steering-wheel play/pause key; the firmware normally rewrites it to MEDIA_PLAY/PAUSE. */
     const val KEYCODE_BYD_AUTO_MEDIA_PLAY_PAUSE = 353
 
+    /**
+     * Geely/Lynk/Zeekr vendor wheel key codes (com.geely.lib.oneosapi.input). Some head units
+     * deliver them as ordinary Android KeyEvents instead of through the vendor input service.
+     */
+    const val KEYCODE_GEELY_R_MEDIA_PLAY_PAUSE = 200085
+    const val KEYCODE_GEELY_R_MEDIA_NEXT = 200087
+    const val KEYCODE_GEELY_R_MEDIA_PREVIOUS = 200088
+
     /** BYD's steering-wheel voice key: a short press, and the code the wheel sends for a long press. */
     const val KEYCODE_BYD_AUTO_MEDIA_VOICE = 304
     const val KEYCODE_BYD_AUTO_MEDIA_VOICE_LONG = 312
@@ -67,13 +75,14 @@ object CarPlayMediaButton {
 
     /** The CarPlay press for [keyCode], or null when the key is not a media key CarPlay handles. */
     fun forKeyCode(keyCode: Int, experimentalDiLink3Keys: Boolean = false): Int? = when (keyCode) {
-        KeyEvent.KEYCODE_MEDIA_NEXT -> NEXT
-        KeyEvent.KEYCODE_MEDIA_PREVIOUS -> PREVIOUS
+        KeyEvent.KEYCODE_MEDIA_NEXT, KEYCODE_GEELY_R_MEDIA_NEXT -> NEXT
+        KeyEvent.KEYCODE_MEDIA_PREVIOUS, KEYCODE_GEELY_R_MEDIA_PREVIOUS -> PREVIOUS
         KeyEvent.KEYCODE_MEDIA_PLAY,
         KeyEvent.KEYCODE_MEDIA_PAUSE,
         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
         KeyEvent.KEYCODE_HEADSETHOOK,
-        KEYCODE_BYD_AUTO_MEDIA_PLAY_PAUSE -> PLAY_PAUSE
+        KEYCODE_BYD_AUTO_MEDIA_PLAY_PAUSE,
+        KEYCODE_GEELY_R_MEDIA_PLAY_PAUSE -> PLAY_PAUSE
         KEYCODE_BYD_AUTO_MEDIA_PLAY_PAUSE_DILINK3 -> if (experimentalDiLink3Keys) PLAY_PAUSE else null
         else -> null
     }
@@ -98,8 +107,8 @@ object CarPlayMediaButton {
     ): Int? {
         if (!sessionActive || inCall) return null
         return when (keyCode) {
-            KeyEvent.KEYCODE_MEDIA_NEXT -> NEXT
-            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> PREVIOUS
+            KeyEvent.KEYCODE_MEDIA_NEXT, KEYCODE_GEELY_R_MEDIA_NEXT -> NEXT
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS, KEYCODE_GEELY_R_MEDIA_PREVIOUS -> PREVIOUS
             else -> null
         }
     }

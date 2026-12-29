@@ -114,8 +114,6 @@ data class AirPlayConfig(
     /** Explicit HUD map stream size in pixels; 0 uses [hudMapSizePercent]. */
     val hudMapWidthPixels: Int = 0,
     val hudMapHeightPixels: Int = 0,
-    /** Explicit HUD map safe area (a car preset, e.g. centred on the stock car position); null uses the markers. */
-    val hudMapSafeArea: AirPlayInsets? = null,
     /** HUD map marker horizontal step (negative = left). */
     val hudMapMarkerHorizontal: Int = 0,
     /** HUD map marker vertical step (negative = up). */
@@ -135,36 +133,51 @@ data class AirPlayConfig(
      * default since 0.2.16; off, the display entries carry no appearance fields, as in 0.2.15.
      */
     val declareAutomaticAppearance: Boolean = true,
-    /** Experimental (Zeekr): offer spatial audio to the iPhone, see [ApacProbe]; [ApacProbe.OFF] by default. */
-    val apacOffer: Int = ApacProbe.OFF,
     /**
      * Keep each declared display's appearance in step with the day/night mode DiPlay applies: /info declares
      * mode 1 (Dark) for both UI and map when [nightAtConnect], and every setNightMode is followed by
-     * uiAppearanceUpdate and mapAppearanceUpdate for the main display and, when there is one, the cluster, as
-     * CarPlaySDK's AirPlayReceiverSessionUIAppearanceUpdate / MapAppearanceUpdate send them. Has no effect while
-     * [declareAutomaticAppearance] is off, because then no display declares an appearance to update.
-     * Experimental and off by default (#1445): since iOS 27.3 the dashboard map stayed light on a DiLink 5.0 car
-     * while the main screen followed setNightMode. Untested on a car. Off, /info and the commands are as before.
+     * uiAppearanceUpdate and mapAppearanceUpdate for the main display and, when there is one, the cluster and
+     * HUD screens (#1445). Has no effect while [declareAutomaticAppearance] is off.
      */
     val displayAppearanceUpdates: Boolean = false,
     /** The day/night mode DiPlay applies when the session's config is built; read only with [displayAppearanceUpdates]. */
     val nightAtConnect: Boolean = false,
+    /** Type-103 format indices backed by a platform Dolby decoder. */
+    val dolbyBufferedFormats: List<Int> = emptyList(),
+    val apacBufferedAudio: Boolean = false,
     /**
-     * Bound the control connections the listener keeps and close one that has not passed pair-verify in time
-     * (see [com.shilapi.xcertplay.network.AirPlayConnectionLimits]). Experimental and off by default: it has
-     * not run on a car over USB yet, and over Wi-Fi only together with other changes. Off, the listener takes every connection and keeps it
-     * until the peer or the session closes it, as every earlier version did.
+     * Experimental CarPlay Ultra ([CarPlayUltra]): enable the vehicle-state protocol
+     * ([CarPlayVehicleState.FEATURE]) when the iPhone proposes it in SETUP, declare
+     * `vehicleStateProtocolInfo` and `displayPanels` in /info, and answer its two data
+     * streams. Off by default; off, SETUP and /info are exactly what ordinary CarPlay
+     * sends. Climate and radio are not connected: no climate/radio accessory is
+     * described and every iPhone write is refused. Read-only vehicle data comes from
+     * [ultraVehicleData] where the edition supplies it; only fields the car has
+     * actually reported are declared, so nothing is shown that the car did not report
+     * and nothing is sent to the car.
      */
-    val limitControlConnections: Boolean = false,
+    val ultraEnabled: Boolean = false,
+    /** Read-only Ultra vehicle data (charge/range/speed/gear/tyres/etc.); null declares none of it. */
+    val ultraVehicleData: UltraVehicleDataSource? = null,
+    /** Optional Ultra climate data & write-back bridge; null declares no climate/seat accessories. */
+    val ultraClimate: UltraClimateDataSource? = null,
 )
 
 /** Per-display appearance updates need displays that declare an appearance (#1445). */
 internal val AirPlayConfig.sendsDisplayAppearanceUpdates: Boolean
     get() = displayAppearanceUpdates && declareAutomaticAppearance
 
-/** The offer, SETUP and controls must all honor the user's audio-output setting. */
+internal val AirPlayConfig.dolbyBufferedOffer: List<Int>
+    get() = when {
+        !bufferedAudioOutputEnabled -> emptyList()
+        apacBufferedAudio -> ApacBufferedFormats.offered
+        dolbyBufferedFormats.isNotEmpty() -> dolbyBufferedFormats + DolbyBufferedFormats.AAC_INDEX
+        else -> emptyList()
+    }
+
+/** Dolby needs the buffered transport even when optional buffered music is off. */
 internal val AirPlayConfig.bufferedAudioOutputEnabled: Boolean
-    get() = mainBufferedAudio && !disableAudioOutput
+    get() = !disableAudioOutput && (mainBufferedAudio || apacBufferedAudio || dolbyBufferedFormats.isNotEmpty())
 
 /**
  * The offer for one session's transport. Calls at the call's own rate apply to wired sessions only: over

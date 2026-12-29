@@ -1,0 +1,16 @@
+<resources>
+    <string name="settings_zeekr_rearview">Цифрове дзеркало заднього виду (експериментально)</string>
+    <string name="rearview_camera">Вибрати камеру</string>
+    <string name="rearview_display">Вибрати додатковий екран</string>
+    <string name="rearview_stop">Зупинити перегляд</string>
+    <string name="rearview_unavailable">Перегляд недоступний. Перевірте дозвіл на камеру та під’єднані додаткові екрани.</string>
+    <string name="rearview_enable_hint">Показує вибрану камеру на вибраному додатковому екрані.</string>
+    <string name="rearview_crop">Обрізання зображення</string>
+    <string name="rearview_flip">Горизонтальне віддзеркалення</string>
+    <string name="rearview_flip_hint">Віддзеркалює зображення, як звичайне дзеркало заднього виду.</string>
+    <string name="rearview_note">Нотатка про пристрій</string>
+    <string name="rearview_refresh">Оновити камери й екрани</string>
+    <string name="rearview_camera_back">Задня камера</string>
+    <string name="rearview_camera_front">Передня камера</string>
+    <string name="rearview_camera_external">Зовнішня камера</string>
+</resources>

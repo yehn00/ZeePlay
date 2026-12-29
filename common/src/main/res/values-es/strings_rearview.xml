@@ -1,0 +1,16 @@
+<resources>
+    <string name="settings_zeekr_rearview">Retrovisor digital (experimental)</string>
+    <string name="rearview_camera">Elegir cámara</string>
+    <string name="rearview_display">Elegir pantalla secundaria</string>
+    <string name="rearview_stop">Detener vista previa</string>
+    <string name="rearview_unavailable">Vista previa no disponible. Comprueba el permiso de cámara y las pantallas secundarias conectadas.</string>
+    <string name="rearview_enable_hint">Muestra la cámara elegida en la pantalla secundaria seleccionada.</string>
+    <string name="rearview_crop">Recorte de imagen</string>
+    <string name="rearview_flip">Reflejo horizontal</string>
+    <string name="rearview_flip_hint">Invierte la imagen como un retrovisor tradicional.</string>
+    <string name="rearview_note">Nota del dispositivo</string>
+    <string name="rearview_refresh">Actualizar cámaras y pantallas</string>
+    <string name="rearview_camera_back">Cámara trasera</string>
+    <string name="rearview_camera_front">Cámara delantera</string>
+    <string name="rearview_camera_external">Cámara externa</string>
+</resources>

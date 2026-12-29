@@ -64,9 +64,8 @@ object ZeekrSensors {
     }
 
     private fun open(context: Context): ZeekrSensorBus? = runCatching {
-        val car = Class.forName(CAR_CLASS).getMethod("create", Context::class.java).invoke(null, context) ?: return null
-        val getSensorManager = car.javaClass.methods.firstOrNull { it.name == "getSensorManager" && it.parameterCount == 0 } ?: return null
-        val sensor = getSensorManager.invoke(car) ?: return null
+        val car = EcarxReflect.createInstance(CAR_CLASS, context) ?: return null
+        val sensor = EcarxReflect.invokeZeroArg(car, listOf("getSensorManager", "SensorManager", "Sensor")) ?: return null
         AdaptApiSensorBus(sensor)
     }.getOrElse { Log.w(TAG, "AdaptAPI sensor manager unavailable", it); null }
 

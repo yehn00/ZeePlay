@@ -9,7 +9,11 @@ import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-enum class AudioCodecKind { AAC_LC, OPUS, LPCM }
+enum class AudioCodecKind(val dolbyMime: String? = null) {
+    AAC_LC, OPUS, LPCM, EAC3("audio/eac3"), EAC3_JOC("audio/eac3-joc");
+
+    val isDolby: Boolean get() = dolbyMime != null
+}
 
 data class AudioFormat(
     val codec: AudioCodecKind,
@@ -22,6 +26,8 @@ data class AudioFormat(
      * 0x10000000 and 0x20000000 count at 16 and 24 kHz (see [MicrophoneConfig.opusClockRate]).
      */
     val rtpClockRate: Int = sampleRate,
+    /** Explicit Android positional mask for decoded spatial PCM. */
+    val spatialChannelMask: Int? = null,
 )
 
 /**
@@ -138,7 +144,6 @@ class AudioStream(
                 val nonce = ByteArray(12).also { shortNonce.copyInto(it, 4) }
                 val sample = readU32Be(wire, 4)
 
-                val openStart = System.nanoTime()
                 val payload = try {
                     AirPlayCrypto.chachaOpen(key, nonce, sealed, aad)
                 } catch (error: Exception) {
@@ -155,13 +160,8 @@ class AudioStream(
                     stats.processed()
                     continue
                 }
-                stats.decrypted(System.nanoTime() - openStart, sealed.size)
                 val rtp = wire.copyOf(RTP_HEADER_LEN) + payload
                 val decryptedNumber = decryptedPackets.incrementAndGet()
-                if (decryptedNumber == 1) {
-                    // Each thread has its own cipher, so only here is it known which one the times above measure (#1177).
-                    onDiagnostic("Audio: decryption type=$streamType chacha=${AirPlayCrypto.chachaImplementation}")
-                }
                 if (decryptedNumber <= FIRST_PACKET_LOG_COUNT) {
                     android.util.Log.i(
                         TAG,

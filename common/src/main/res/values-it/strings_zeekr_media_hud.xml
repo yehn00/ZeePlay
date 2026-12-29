@@ -1,0 +1,6 @@
+<resources>
+    <string name="settings_zeekr_lyrics">Testi sincronizzati</string>
+    <string name="settings_zeekr_lyrics_description">Invia titolo, artista, album e durata del brano CarPlay a LRCLIB per mostrarne il testo nella scheda multimediale. Si applica alla prossima connessione.</string>
+    <string name="settings_zeekr_hud_editor">Modifica HUD compatto</string>
+    <string name="zeekr_hud_editor_hint">Trascina la freccia, la distanza, il nome della strada o l’orario di arrivo. Salva per applicare.</string>
+</resources>
