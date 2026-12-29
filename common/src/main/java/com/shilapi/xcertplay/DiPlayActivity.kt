@@ -1053,7 +1053,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         val right = column().apply {
             gravity = Gravity.CENTER_HORIZONTAL
             if (BuildConfig.IS_ZEEKR) {
-                background = ZeekrSettingsStyleB.cardBackground(this@DiPlayActivity, palette.systemBarIconsAreDark)
+                background = rounded(SURFACE, BORDER)
                 setPadding(dp(ZeekrHmiTokens.CARD_PADDING_DP), dp(ZeekrHmiTokens.CARD_PADDING_DP),
                     dp(ZeekrHmiTokens.CARD_PADDING_DP), dp(ZeekrHmiTokens.CARD_PADDING_DP))
             }
@@ -7998,8 +7998,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         parent.addView(button, buttonLayout); parent.addView(space(12))
     }
     private fun card() = column().apply {
-        background = if (BuildConfig.IS_ZEEKR) ZeekrSettingsStyleB.cardBackground(this@DiPlayActivity, palette.systemBarIconsAreDark)
-        else rounded(SURFACE, BORDER)
+        background = rounded(SURFACE, BORDER)
         val padding = dp(if (BuildConfig.IS_ZEEKR) ZeekrHmiTokens.CARD_PADDING_DP else 24)
         setPadding(padding, padding, padding, padding)
     }
@@ -8136,26 +8135,14 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     )
 
     private fun button(title: String, primary: Boolean, click: () -> Unit) = SettingButton(this, MUTED, ACCENT).apply {
-        val isLight = palette.systemBarIconsAreDark
         isAllCaps = false
         textSize = if (BuildConfig.IS_ZEEKR) 16f else 18f
-        setTextColor(
-            if (BuildConfig.IS_ZEEKR) {
-                if (primary) ZeekrSettingsStyleB.primaryTextColor(isLight)
-                else ZeekrSettingsStyleB.secondaryTextColor(isLight)
-            } else {
-                if (primary) ON_ACCENT else TEXT
-            },
-        )
-        typeface = Typeface.create("sans-serif-medium", if (BuildConfig.IS_ZEEKR && primary) Typeface.BOLD else Typeface.NORMAL)
-        background = if (BuildConfig.IS_ZEEKR) {
-            ZeekrSettingsStyleB.pillBackground(this@DiPlayActivity, primary, isLight, radiusDp = ZeekrHmiTokens.BUTTON_RADIUS_DP.toFloat())
-        } else {
-            android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(RIPPLE), buttonShape(if (primary) ACCENT else BUTTON, if (primary) ACCENT else BORDER), null)
-        }
-        setPadding(dp(16), 0, dp(16), 0); minHeight = dp(if (BuildConfig.IS_ZEEKR) 50 else 56); stateListAnimator = null
+        setTextColor(if (primary) ON_ACCENT else TEXT)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        background = android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(RIPPLE), buttonShape(if (primary) ACCENT else BUTTON, if (primary) ACCENT else BORDER), null)
+        setPadding(dp(16), 0, dp(16), 0); minHeight = dp(56); stateListAnimator = null
         compoundDrawablePadding = dp(12)
-        foreground = if (BuildConfig.IS_ZEEKR) focusRing(ZeekrHmiTokens.BUTTON_RADIUS_DP) else buttonFocusRing()
+        foreground = buttonFocusRing()
         text = title
         searchIndexSink?.add(title.substringBefore(VALUE_SEPARATOR))
         setOnClickListener { click() }
@@ -8165,22 +8152,10 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                 val inset = dp(ZeekrHmiTokens.CONTROL_VERTICAL_INSET_DP)
                 setPaddingRelative(paddingStart, inset, paddingEnd, inset)
             }
-            if (BuildConfig.IS_ZEEKR) {
-                if (quiet) {
-                    val shape = buttonShape(Color.TRANSPARENT, Color.TRANSPARENT, height)
-                    background = android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(RIPPLE), shape, null)
-                    foreground = focusRing((shape.cornerRadius / resources.displayMetrics.density).roundToInt())
-                } else {
-                    val radiusDp = ZeekrHmiTokens.BUTTON_RADIUS_DP.toFloat()
-                    background = ZeekrSettingsStyleB.pillBackground(this@DiPlayActivity, primary, palette.systemBarIconsAreDark, radiusDp)
-                    foreground = focusRing(ZeekrHmiTokens.BUTTON_RADIUS_DP)
-                }
-            } else {
-                val shape = buttonShape(if (quiet) Color.TRANSPARENT else if (primary) ACCENT else BUTTON,
-                    if (quiet) Color.TRANSPARENT else if (primary) ACCENT else BORDER, height)
-                background = android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(RIPPLE), shape, null)
-                foreground = focusRing((shape.cornerRadius / resources.displayMetrics.density).roundToInt())
-            }
+            val shape = buttonShape(if (quiet) Color.TRANSPARENT else if (primary) ACCENT else BUTTON,
+                if (quiet) Color.TRANSPARENT else if (primary) ACCENT else BORDER, height)
+            background = android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(RIPPLE), shape, null)
+            foreground = focusRing((shape.cornerRadius / resources.displayMetrics.density).roundToInt())
         }
     }
 
