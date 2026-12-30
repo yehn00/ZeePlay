@@ -2,5 +2,5 @@
 <resources>
     <string name="home_public_preview">ZeePlay\u0020·\u0020%1$s</string>
     <string name="about_public_preview_prefix">Version\u0020·\u0020%1$s</string>
-    <string name="an_independent_carplay_receiver_for_android_head_units_wir">An independent CarPlay receiver for Android head units. Wired and wireless connections run on the head unit with local authentication. An ordinary iPhone connects without a jailbreak, Mac, dongle, or sign-in.\n\nThis product is not certified by Apple.</string>
+    <string name="an_independent_carplay_receiver_for_android_head_units_wir">An independent CarPlay receiver for Android head units. Wired and wireless connections run on the head unit with local authentication. An ordinary iPhone connects without a jailbreak, Mac, dongle, or sign-in.</string>
 </resources>
