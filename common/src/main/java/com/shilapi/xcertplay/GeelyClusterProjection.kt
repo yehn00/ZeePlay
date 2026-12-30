@@ -183,7 +183,7 @@ internal object GeelyClusterProjection {
             heldInProcess = heldInProcess,
             claimed = AirPlayPersistence.loadClusterProjectionHeld(context),
             mapEnabled = AirPlayPersistence.loadClusterMapEnabled(context),
-            supported = runCatching { GeelyClusterDisplay.supported() }.getOrDefault(false),
+            supported = runCatching { GeelyClusterDisplay.supported() || ZeekrClusterDisplay.supported() }.getOrDefault(false),
             projecting = ::status,
         )
         when (action) {

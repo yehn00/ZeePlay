@@ -76,12 +76,17 @@ internal fun createZeekrMusicClient(
         4 -> result(send(CarPlayMediaButton.PREVIOUS))
         8 -> {
             // Shipped 8295 client ignores the payload here; some firmware sends the source
-            // without an int. Only a present, different source is refused.
+            // without an int. Accept both CarPlay (38) and online music (6); refuse others.
             val requested = if (data.dataAvail() >= 4) data.readInt() else null
-            result((requested == null || requested == ZeekrMediaProtocol.SOURCE) && send(CarPlayMediaButton.PLAY))
+            result((requested == null || requested == ZeekrMediaProtocol.SOURCE || requested == ZeekrMediaProtocol.SOURCE_ONLINE_MUSIC) && send(CarPlayMediaButton.PLAY))
         }
         10 -> { reply?.writeNoException(); reply?.writeStrongBinder(if (active()) info() else null) }
-        11 -> { reply?.writeNoException(); reply?.writeIntArray(if (active()) intArrayOf(ZeekrMediaProtocol.SOURCE) else intArrayOf()) }
+        11 -> {
+            reply?.writeNoException()
+            reply?.writeIntArray(
+                if (active()) intArrayOf(ZeekrMediaProtocol.SOURCE, ZeekrMediaProtocol.SOURCE_ONLINE_MUSIC) else intArrayOf()
+            )
+        }
         12 -> { reply?.writeNoException(); reply?.writeInt(if (active()) ZeekrMediaProtocol.SOURCE else 0) }
         13 -> { reply?.writeNoException(); reply?.writeLong(if (active()) progress() else 0L) }
         14 -> { noteListCall(14, playlistCalls); data.readInt(); reply?.writeNoException(); reply?.writeInt(-1) } // null playlist

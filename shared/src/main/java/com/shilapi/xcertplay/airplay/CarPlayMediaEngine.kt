@@ -749,11 +749,26 @@ class CarPlayMediaEngine(
         sessionStreams
             .filter { isScreenStreamType(it.type) }
             .forEach { sink.onScreenStreamActive(it.type, false) }
-        sessionStreams.forEach { streams.remove(it)?.close() }
-        audioMeta.clear()
-        pendingMicrophone.keys.removeAll { it.session === session }
-        audioCaptures.values.forEach(AudioPacketCapture::close)
-        audioCaptures.clear()
+        // An abrupt disconnect sends no TEARDOWN: release each stream here as onTeardown does, stopping its
+        // microphone uplink (which would keep recording and holding communication mode) and its renderer.
+        // Buffered streams were retired above and are excluded from sessionStreams.
+        sessionStreams.forEach { key ->
+            val streamId = AudioStreamId(key.type, key.audioType)
+            if (pendingMicrophone.remove(key) != null) sink.onMicrophoneStopped(streamId)
+            audioMeta.remove(key)
+            audioCaptures.remove(key)?.close()
+            sink.onAudioStopped(streamId)
+            streams.remove(key)?.close()
+        }
+        // A SETUP whose stream never came up can leave a pending microphone with no stream entry to find it by.
+        pendingMicrophone.keys.filter { it.session === session }.forEach { key ->
+            if (pendingMicrophone.remove(key) != null) sink.onMicrophoneStopped(AudioStreamId(key.type, key.audioType))
+        }
+        // Keep the other sessions' feedback metadata and packet captures.
+        audioMeta.keys.filter { it.session === session }.forEach { audioMeta.remove(it) }
+        audioCaptures.keys.filter { it.session === session }.forEach { key ->
+            audioCaptures.remove(key)?.close()
+        }
     }
 
     /** Removes ownership before a close that may block on delivery or invoke the sink. */

@@ -395,25 +395,35 @@ class ZeekrMediaSourceTest {
         source.start()
         source.update(CarPlayNowPlaying(title = "Phone song", playing = true), null)
         idle()
+        assertEquals(1, car.binds)
+        assertEquals(0, car.initCalls)
         assertEquals(1, car.registrations)
         assertEquals(car.context.packageName, car.currentPackage)
         assertEquals("Phone song", car.title)
+        assertTrue("mediaCenterUpdateSourceTypeList" in car.routedMethods)
+        assertTrue("mediaCenterMediaPartRegister" in car.routedMethods)
+        assertTrue("mediaCenterRequestPlay" in car.routedMethods)
+        assertTrue("mediaCenterUpdateCurrentSourceType" in car.routedMethods)
+        assertEquals(listOf(true), car.foregroundCalls)
         assertTrue(source.select(38, 0))
-        assertEquals(listOf(1), sent)
+        assertTrue(source.select(6, 0))
+        assertFalse(source.select(99, 0))
+        assertEquals(listOf(1, 1), sent)
         source.close()
         idle()
         assertEquals(1, car.unregistered)
-        assertEquals(1, car.removedListeners)
+        assertEquals(listOf(true, false), car.foregroundCalls)
+        assertEquals(0, car.removedListeners)
     }
 
     @Test fun lateDirectConnectionDoesNotReplaceARecoveredCoreRegistration() {
-        val car = FakeCar(initFailures = Int.MAX_VALUE, initFailureReason = 305,
-            directPresent = true, delayDirectConnection = true)
+        val car = FakeCar(initFailures = 0, directPresent = true, delayDirectConnection = true)
         val source = ZeekrMediaSource(car.context, { true }, Handler(Looper.getMainLooper()))
         source.start()
-        source.update(CarPlayNowPlaying(title = "Recovered", playing = true), null)
+        // Direct bind returned null -> falls back to CoreService, then a late direct callback arrives.
+        car.directConnection!!.onNullBinding(ZeekrMediaSource.DIRECT_COMPONENT)
         idle()
-        car.connected()
+        source.update(CarPlayNowPlaying(title = "Recovered", playing = true), null)
         idle()
         assertEquals(1, car.registrations)
         car.directConnection!!.onServiceConnected(ZeekrMediaSource.DIRECT_COMPONENT, car.direct)
@@ -431,7 +441,7 @@ class ZeekrMediaSourceTest {
         val source = ZeekrMediaSource(car.context, { true }, Handler(Looper.getMainLooper()))
         source.start()
         idle()
-        car.coreConnection!!.onServiceDisconnected(ZeekrMediaSource.COMPONENT)
+        car.coreConnection?.onServiceDisconnected(ZeekrMediaSource.COMPONENT)
         idle()
         source.update(CarPlayNowPlaying(title = "Still playing", playing = true), null)
         idle()
@@ -567,7 +577,7 @@ class ZeekrMediaSourceTest {
         val source = ZeekrMediaSource(car.context, { sent += it; true }, Handler(Looper.getMainLooper()))
         source.start()
         idle()
-        assertEquals(listOf(38), car.sources.toList())
+        assertEquals(listOf(38, 6), car.sources.toList())
         assertEquals(0, car.claims)
         val song = CarPlayNowPlaying(title = "Phone song", artist = "Artist", elapsedMillis = 1200, playing = true)
         source.update(song, null)
@@ -703,6 +713,8 @@ class ZeekrMediaSourceTest {
         var state = -1
         var position = -1L
         val routedProgress = mutableListOf<ByteArray>()
+        val routedMethods = mutableListOf<String>()
+        val foregroundCalls = mutableListOf<Boolean>()
         val lyricCalls = mutableListOf<String>()
         var omitDetailsResult = false
         var rejectLineOnce = false
@@ -794,38 +806,70 @@ class ZeekrMediaSourceTest {
             assertEquals(1, data.readInt())
             assertEquals("mediacenter", data.readString())
             assertEquals("ZeekrMediaCenterAPI", data.readString())
-            val method = data.readString()
-            val parameter = data.createByteArray()!!
+            val method = data.readString()!!
+            val parameter = data.createByteArray()
             assertNull(data.createByteArray())
             val callback = data.readStrongBinder()!!
-            if (status == 200) when (method) {
-                "mediaCenterRegisterMusicNew" -> {
-                    assertEquals(context.packageName, ZeekrMediaProtocol.readStringMessage(parameter))
-                    registrations++
-                    client = ZeekrMediaProtocol.call(callback, ZeekrMediaProtocol.REGISTER_CALLBACK, 2) { it.readStrongBinder() }
-                    tokenReceiver = ZeekrMediaProtocol.call(callback, ZeekrMediaProtocol.REGISTER_CALLBACK, 1) { it.readStrongBinder() }
-                }
-                "mediaCenterUpdateMediaContentNew" -> {
-                    mediaReceiver = callback
-                    if (!delayed) deliver()
-                }
-                "mediaCenterRegisterExtMediaClient" -> Unit
-                "mediaCenterUpdateMediaPart" -> {
-                    assertArrayEquals(byteArrayOf(10, 0), parameter)
-                    partCallback = callback
-                    ZeekrMediaProtocol.command(callback, ZeekrMediaProtocol.PART_CALLBACK, 1) {
-                        it.writeStrongBinder(part)
+            if (status == 200) {
+                routedMethods += method
+                when (method) {
+                    "mediaCenterRegisterMusicNew" -> {
+                        assertEquals(context.packageName, ZeekrMediaProtocol.readStringMessage(parameter))
+                        registrations++
+                        client = ZeekrMediaProtocol.call(callback, ZeekrMediaProtocol.REGISTER_CALLBACK, 2) { it.readStrongBinder() }
+                        tokenReceiver = ZeekrMediaProtocol.call(callback, ZeekrMediaProtocol.REGISTER_CALLBACK, 1) { it.readStrongBinder() }
                     }
+                    "mediaCenterUpdateMediaContentNew" -> {
+                        mediaReceiver = callback
+                        if (!delayed) deliver()
+                    }
+                    "mediaCenterRegisterExtMediaClient" -> Unit
+                    "mediaCenterUpdateSourceTypeList" -> {
+                        assertSame(identity, callback)
+                        assertArrayEquals(byteArrayOf(8, 6), parameter)
+                    }
+                    "mediaCenterMediaPartRegister" -> {
+                        assertSame(identity, callback)
+                        assertEquals(
+                            """{"mediaContentTypeList":[6],"packageName":"${context.packageName}","sourceType":6}""",
+                            ZeekrMediaProtocol.readStringMessage(parameter),
+                        )
+                    }
+                    "mediaCenterRequestPlay" -> {
+                        assertSame(identity, callback)
+                        assertNull(parameter)
+                    }
+                    "mediaCenterUpdateCurrentSourceType" -> {
+                        assertSame(identity, callback)
+                        assertArrayEquals(byteArrayOf(8, 6), parameter)
+                    }
+                    "mediaCenterSetIsForeground" -> {
+                        assertSame(identity, callback)
+                        val fgTrue = ZeekrMediaProtocol.setIsForegroundMessage(context.packageName, true)
+                        val fgFalse = ZeekrMediaProtocol.setIsForegroundMessage(context.packageName, false)
+                        when {
+                            parameter.contentEquals(fgTrue) -> foregroundCalls += true
+                            parameter.contentEquals(fgFalse) -> foregroundCalls += false
+                            else -> fail("unexpected setIsForeground payload")
+                        }
+                    }
+                    "mediaCenterUpdateMediaPart" -> {
+                        assertArrayEquals(byteArrayOf(10, 0), parameter)
+                        partCallback = callback
+                        ZeekrMediaProtocol.command(callback, ZeekrMediaProtocol.PART_CALLBACK, 1) {
+                            it.writeStrongBinder(part)
+                        }
+                    }
+                    "mediaCenterUpdateCurrentProgress" -> {
+                        assertSame(identity, callback)
+                        if (rejectProgressOnce) {
+                            rejectProgressOnce = false
+                            reply.writeNoException(); reply.writeInt(1); reply.writeInt(503)
+                            return
+                        } else routedProgress += parameter!!
+                    }
+                    else -> fail("unexpected route $method")
                 }
-                "mediaCenterUpdateCurrentProgress" -> {
-                    assertSame(identity, callback)
-                    if (rejectProgressOnce) {
-                        rejectProgressOnce = false
-                        reply.writeNoException(); reply.writeInt(1); reply.writeInt(503)
-                        return
-                    } else routedProgress += parameter
-                }
-                else -> fail("unexpected route $method")
             }
             reply.writeNoException(); reply.writeInt(1); reply.writeInt(status)
         }
@@ -835,7 +879,8 @@ class ZeekrMediaSourceTest {
             val manager = mock(PackageManager::class.java)
             `when`(manager.resolveService(any(Intent::class.java), eq(0))).thenAnswer {
                 val intent = it.getArgument<Intent>(0)
-                val available = if (intent.component?.packageName == "com.zeekr.mediacenter") directPresent else present
+                val pkg = intent.component?.packageName ?: intent.`package`
+                val available = if (pkg == "com.zeekr.mediacenter") directPresent else present
                 if (available) ResolveInfo() else null
             }
             `when`(manager.resolveContentProvider(anyString(), anyInt())).thenAnswer {
@@ -849,11 +894,13 @@ class ZeekrMediaSourceTest {
                 override fun getPackageManager(): PackageManager = manager
                 override fun bindService(intent: Intent, connection: ServiceConnection, flags: Int): Boolean {
                     binds++
-                    if (intent.component!!.packageName == "com.zeekr.coreservice") coreConnection = connection
-                    if (intent.component!!.packageName == "com.zeekr.mediacenter") {
+                    val pkg = intent.component?.packageName ?: intent.`package`
+                    val comp = intent.component ?: if (pkg == "com.zeekr.mediacenter") ZeekrMediaSource.DIRECT_COMPONENT else ZeekrMediaSource.COMPONENT
+                    if (pkg == "com.zeekr.coreservice") coreConnection = connection
+                    if (pkg == "com.zeekr.mediacenter") {
                         directConnection = connection
-                        if (!delayDirectConnection) connection.onServiceConnected(intent.component!!, direct)
-                    } else connection.onServiceConnected(intent.component!!, core)
+                        if (!delayDirectConnection) connection.onServiceConnected(comp, direct)
+                    } else connection.onServiceConnected(comp, core)
                     return true
                 }
                 override fun unbindService(connection: ServiceConnection) = Unit

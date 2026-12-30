@@ -138,6 +138,8 @@ class AdaptiveSettingsUiTest {
     }
 
     @Test fun headerShortcutTogglesAppearanceAndReturnsFocusToItself() {
+        // Zeekr defaults to AUTO, which resolves to light under Robolectric; start both editions dark.
+        AirPlayPersistence.saveAppAppearance(context, AppAppearance.DARK)
         val screen = openSettings()
         val switchToLight = screen.getString(R.string.settings_switch_to_light_appearance)
         val button = descendants(screen.window.decorView).single {
@@ -199,6 +201,8 @@ class AdaptiveSettingsUiTest {
     @Test
     @Config(sdk = [29], qualifiers = "en-w500dp-h400dp")
     fun appearanceRepaintKeepsTheCurrentSettingsPageAndScrollPosition() {
+        // Zeekr defaults to AUTO, which resolves to light under Robolectric; start both editions dark.
+        AirPlayPersistence.saveAppAppearance(context, AppAppearance.DARK)
         val screen = openSettings()
         descendants(screen.window.decorView).single {
             it.contentDescription == screen.getString(
@@ -636,6 +640,7 @@ class AdaptiveSettingsUiTest {
             .performClick()
         val density = screen.resources.displayMetrics.density
         fun dp(value: Int) = Math.round(value * density)
+        val expectedMinHeightDp = if (com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR) 50 else 60
         val scroll = ReflectionHelpers.getField<ScrollView>(screen, "rootScroll")
 
         val buttons = descendants(scroll).filterIsInstance<android.widget.Button>()
@@ -646,7 +651,7 @@ class AdaptiveSettingsUiTest {
         buttons.forEach { button ->
             val lp = button.layoutParams as LinearLayout.LayoutParams
             assertEquals(button.text.toString(), ViewGroup.LayoutParams.WRAP_CONTENT, lp.height)
-            assertEquals(button.text.toString(), dp(60), button.minHeight)
+            assertEquals(button.text.toString(), dp(expectedMinHeightDp), button.minHeight)
             assertEquals(button.text.toString(), 0, lp.topMargin)
             assertTrue(button.text.toString(), lp.bottomMargin in setOf(0, dp(6), dp(12)))
         }
@@ -672,12 +677,16 @@ class AdaptiveSettingsUiTest {
         // The title sits inside the text column, which sits inside the icon preview row.
         val preview = iconTitle.parent.parent as LinearLayout
         val card = preview.parent as LinearLayout
-        // The first button after the preview is now the "Car brand badge · …" row.
+        // The first button after the preview is the "Car brand badge · …" row on standard.
+        // Zeekr has no brand badges, so its first button is the image picker.
         val firstButton = (card.indexOfChild(preview) + 1 until card.childCount)
             .map { card.getChildAt(it) }.first { it is android.widget.Button } as android.widget.Button
-        assertTrue(
-            firstButton.text.startsWith(screen.getString(R.string.settings_car_brand_title)),
-        )
+        val expectedFirstButton = screen.getString(if (com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR) {
+            R.string.choose_image
+        } else {
+            R.string.settings_car_brand_title
+        })
+        assertTrue(firstButton.text.startsWith(expectedFirstButton))
 
         // The gap between the preview row and its button is carried by the preview row.
         assertEquals(Math.round(12 * screen.resources.displayMetrics.density),
@@ -1521,15 +1530,76 @@ class AdaptiveSettingsUiTest {
         verifyLanguageAndAboutDestinations(expanded = true)
     }
 
+    @Test
+    @Config(qualifiers = "en-w900dp-h700dp")
+    fun expandedSingleColumnOverviewDeduplicatesRailDestinations() {
+        val screen = openSettings()
+        assertTrue(ReflectionHelpers.callInstanceMethod<Boolean>(screen, "isExpandedSettingsLayout"))
+        // w900dp has the persistent rail but not enough width for the standard two-column overview.
+        val rail = ReflectionHelpers.getField<ScrollView>(screen, "settingsRailScroll")
+            ?: error("Expanded Settings always renders the rail")
+        val categoryScroll = ReflectionHelpers.getField<ScrollView>(screen, "rootScroll")
+        fun openDescription(category: SettingsCategory): String = screen.getString(
+            R.string.settings_open_category,
+            ReflectionHelpers.callInstanceMethod<String>(screen, "settingsCategoryTitle",
+                ReflectionHelpers.ClassParameter(SettingsCategory::class.java, category)),
+        )
+        val allCategories = SettingsCategory.entries.map { openDescription(it) }
+        val railDescriptions = descendants(rail).mapNotNull { it.contentDescription?.toString() }
+            .filter { it in allCategories }
+            .toList()
+        assertEquals("The rail lists every category in SettingsCategory.entries order",
+            allCategories, railDescriptions)
+        val cardDescriptions = descendants(categoryScroll).mapNotNull { it.contentDescription?.toString() }
+            .filter { it in allCategories }
+            .toList()
+        if (com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR) {
+            assertTrue("Expanded single-column Zeekr must not repeat rail categories as cards: $cardDescriptions",
+                cardDescriptions.isEmpty())
+            assertTrue(texts(screen).any { it.text == screen.getString(R.string.settings_quick_settings) })
+            assertFalse("Zeekr replaces the Your setup cards with the rail",
+                texts(screen).any { it.text == screen.getString(R.string.settings_your_setup) })
+        } else {
+            val expectedCards = listOf(
+                SettingsCategory.CONNECTION, SettingsCategory.DISPLAY, SettingsCategory.AUDIO,
+                SettingsCategory.NAVIGATION, SettingsCategory.VEHICLE, SettingsCategory.LANGUAGE,
+                SettingsCategory.ABOUT, SettingsCategory.DIAGNOSTICS, SettingsCategory.ADVANCED,
+            ).map { openDescription(it) }
+            assertEquals("Standard edition keeps the overview destination cards",
+                expectedCards, cardDescriptions)
+        }
+    }
+
     private fun verifyLanguageAndAboutDestinations(expanded: Boolean) {
         val screen = openSettings()
         val categoryScroll = ReflectionHelpers.getField<ScrollView>(screen, "rootScroll")
-        val languageDestination = descendants(categoryScroll).single {
+        // Expanded Zeekr renders every category in the persistent rail instead of overview cards.
+        val railOnly = expanded && com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR
+        val destinationScope = if (railOnly) {
+            ReflectionHelpers.getField<ScrollView>(screen, "settingsRailScroll")
+        } else {
+            categoryScroll
+        }
+        val languageDestination = descendants(destinationScope).single {
             it.contentDescription == screen.getString(R.string.settings_open_category,
                 screen.getString(R.string.language_section_title))
         }
-        assertTrue(isInside(languageDestination, categoryScroll))
-        run {
+        assertTrue(isInside(languageDestination, destinationScope))
+        if (railOnly) {
+            val expectedRail = SettingsCategory.entries.map { category ->
+                screen.getString(R.string.settings_open_category,
+                    ReflectionHelpers.callInstanceMethod<String>(screen, "settingsCategoryTitle",
+                        ReflectionHelpers.ClassParameter(SettingsCategory::class.java, category)))
+            }
+            val actualRail = descendants(destinationScope).mapNotNull { it.contentDescription?.toString() }
+                .filter { it in expectedRail }
+                .toList()
+            assertEquals("Rail destinations must follow SettingsCategory.entries", expectedRail, actualRail)
+            assertFalse("Expanded Zeekr must not repeat rail destinations as overview cards",
+                descendants(categoryScroll).any { view ->
+                    view.contentDescription?.toString()?.let { it in expectedRail } == true
+                })
+        } else run {
             val titles = descendants(categoryScroll).mapNotNull { it.contentDescription?.toString() }.toList()
             val vehicle = screen.getString(R.string.settings_open_category, screen.getString(R.string.settings_vehicle))
             val language = screen.getString(R.string.settings_open_category, screen.getString(R.string.language_section_title))

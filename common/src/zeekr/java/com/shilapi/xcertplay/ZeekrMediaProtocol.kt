@@ -34,9 +34,10 @@ internal object ZeekrMediaProtocol {
     const val TX_SR_GET_RECOVERY_INFO = 4
     const val TX_SR_SET_CALLBACK = 5
     const val TX_SR_ON_COMPLETE = 6
-    // 38 is the CarPlay source type; the media center only matches lyrics and shows the
-    // desktop card for it. 6 (generic music) was ignored as an ordinary source.
+    // 38 is the CarPlay source type; 6 is SOURCE_TYPE_ONLINE_MUSIC (used by ZCarPlay on
+    // com.fce.onlinemedia / Zeekr 007). Both are registered and accepted.
     const val SOURCE = 38
+    const val SOURCE_ONLINE_MUSIC = 6
 
     fun <T> call(binder: IBinder, descriptor: String, code: Int,
         write: (Parcel) -> Unit = {}, read: (Parcel) -> T): T {
@@ -61,7 +62,7 @@ internal object ZeekrMediaProtocol {
     fun route(core: IBinder, method: String, parameter: String, callback: IBinder,
         descriptor: String = CORE): Int = route(core, method, stringMessage(parameter), callback, descriptor)
 
-    fun route(core: IBinder, method: String, parameter: ByteArray, callback: IBinder,
+    fun route(core: IBinder, method: String, parameter: ByteArray?, callback: IBinder,
         descriptor: String = CORE): Int =
         call(core, descriptor, if (descriptor == SUPPORT) 3 else 6, { request ->
             request.writeInt(1)
@@ -86,6 +87,19 @@ internal object ZeekrMediaProtocol {
             write(bytes)
         }.toByteArray()
     }
+
+    fun sourceTypeMessage(sourceType: Int): ByteArray = ByteArrayOutputStream().apply {
+        write(8)
+        var value = sourceType.coerceAtLeast(0)
+        while (value > 127) {
+            write((value and 127) or 128)
+            value = value ushr 7
+        }
+        write(value)
+    }.toByteArray()
+
+    fun setIsForegroundMessage(packageName: String, foreground: Boolean): ByteArray =
+        stringMessage(packageName) + byteArrayOf(0x10, if (foreground) 1 else 0)
 
     fun progressMessage(positionMillis: Long): ByteArray = ByteArrayOutputStream().apply {
         write(8)

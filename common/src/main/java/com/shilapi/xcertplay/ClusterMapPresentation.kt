@@ -170,9 +170,10 @@ internal class ClusterMapPresentation(
 
     override fun onStart() {
         super.onStart()
-        // On the Geely head unit the cluster keeps its factory layer over Android's display 2
-        // until the DIM service is asked to project; the stock map does the same.
-        if (!GeelyClusterDisplay.supported()) return
+        // On Geely / Zeekr firmware exposing DimNaviService, the cluster keeps its factory layer
+        // over Android's display until the DIM service is asked to project. No-ops safely when
+        // DimNaviService is absent.
+        if (!GeelyClusterDisplay.supported() && !ZeekrClusterDisplay.supported()) return
         projectionWatchdog.reset()
         if (GeelyClusterProjection.set(true, context)) projectionWatchdog.assertedProjection()
         // That switch belongs to the head unit, not to DiPlay: waking the stock map moves the
@@ -183,7 +184,7 @@ internal class ClusterMapPresentation(
     }
 
     override fun onStop() {
-        if (GeelyClusterDisplay.supported()) {
+        if (GeelyClusterDisplay.supported() || ZeekrClusterDisplay.supported()) {
             projectionHandler.removeCallbacks(projectionTick)
             // Hand the projection back only while DiPlay still holds it. The switch is head-unit-wide
             // and the stock map drives it too, so when the map owns the cluster (the wheel key woke
@@ -263,16 +264,19 @@ internal class ClusterMapPresentation(
             if (name == null) {
                 // Never replace a missing 5.1 side layer with a full-screen display.
                 if (DiLink51ClusterLayout.supported()) return null
-                if (GeelyClusterDisplay.supported()) {
+                if (GeelyClusterDisplay.supported() || ZeekrClusterDisplay.supported()) {
                     return displays.firstOrNull { display ->
                         val size = sizeOf(display)
                         GeelyClusterDisplay.matches(display, size.x, size.y)
                     }
                 }
                 if (ZeekrClusterDisplay.supported()) {
-                    return displays.firstOrNull { display ->
+                    return displays.filter { display ->
                         val size = sizeOf(display)
                         ZeekrClusterDisplay.matches(display, size.x, size.y)
+                    }.maxByOrNull { display ->
+                        val size = sizeOf(display)
+                        size.x.toLong() * size.y.toLong()
                     }
                 }
                 return displays.firstOrNull { display ->

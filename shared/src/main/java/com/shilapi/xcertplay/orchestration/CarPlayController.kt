@@ -729,15 +729,24 @@ class CarPlayController(
     }
 
     /** Moves CarPlay on the main screen to its declared view area [index], for example another dock edge. */
-    fun showViewArea(index: Int): Boolean {
+    fun showViewArea(index: Int): Boolean = showViewArea(index, null)
+
+    /**
+     * As [showViewArea]; [onResult] receives the actual send result from the touch worker, so a caller does not
+     * mistake queueing for a sent command. Returns false when the command could not be queued at all.
+     */
+    fun showViewArea(index: Int, onResult: ((Boolean) -> Unit)?): Boolean {
         if (closed) return false
         val session = activeSession ?: return false
         val token = session.mainScreenSessionToken() ?: return false
         return try {
             touchExecutor.execute {
+                var sent = false
                 if (!closed && activeSession === session && session.mainScreenSessionToken() === token) {
-                    debugLog("View area $index sent=${session.showViewArea(index)}")
+                    sent = session.showViewArea(index)
                 }
+                debugLog("View area $index sent=$sent")
+                onResult?.invoke(sent)
             }
             true
         } catch (_: Exception) {

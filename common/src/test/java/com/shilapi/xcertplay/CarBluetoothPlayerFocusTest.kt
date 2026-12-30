@@ -83,6 +83,20 @@ class CarBluetoothPlayerFocusTest {
         assertTrue(reports.single(), reports.single().endsWith("result=no answer within 5s"))
     }
 
+    @Test fun aCancelledRequestIsLetGoAndALateAnswerPreparesNothing() {
+        val player = fake.player()
+        val reports = mutableListOf<String>()
+
+        player.ask("iphone-playing", reports::add)
+        player.cancel()
+        fake.browsers.single().callbacks.connected()
+        fake.timeouts.single().second()
+
+        assertTrue(fake.prepared.isEmpty())
+        assertEquals(1, fake.browsers.single().disconnects)
+        assertTrue(reports.isEmpty())
+    }
+
     @Test fun aRequestWaitingForItsAnswerIsNotDoubled() {
         val player = fake.player()
 

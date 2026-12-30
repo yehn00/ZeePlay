@@ -1310,8 +1310,9 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         val twoColumns = isExpandedSettingsLayout && resources.configuration.let {
             SettingsLayoutPolicy.overviewHasTwoColumns(it.screenWidthDp, it.fontScale)
         }
-        if (twoColumns && BuildConfig.IS_ZEEKR) {
-            // The Zeekr sidebar already lists every category persistently, so skip the duplicate card list.
+        if (isExpandedSettingsLayout && BuildConfig.IS_ZEEKR) {
+            // The Zeekr rail lists every category whenever the layout is expanded, including
+            // single-column widths, so the overview never repeats those destinations as cards.
             content.addView(settingsSectionHeading(R.string.settings_quick_settings))
             content.addView(quickSettingsCard(), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(SETTINGS_BLOCK_GAP_DP) })
         } else if (twoColumns) {

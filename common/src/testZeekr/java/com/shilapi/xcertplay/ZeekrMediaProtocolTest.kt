@@ -72,10 +72,46 @@ class ZeekrMediaProtocolTest {
         assertEquals(listOf(CarPlayMediaButton.PLAY, CarPlayMediaButton.PAUSE, CarPlayMediaButton.NEXT, CarPlayMediaButton.PREVIOUS), sent)
         assertEquals(0, intCall(client, ZeekrMediaProtocol.CLIENT, 8) { it.writeInt(2) })
         assertEquals(1, intCall(client, ZeekrMediaProtocol.CLIENT, 8) { it.writeInt(38) })
+        assertEquals(1, intCall(client, ZeekrMediaProtocol.CLIENT, 8) { it.writeInt(6) })
+        val sources = ZeekrMediaProtocol.call(client, ZeekrMediaProtocol.CLIENT, 11) { it.createIntArray() }
+        assertArrayEquals(intArrayOf(38, 6), sources)
         active = false
         assertEquals(0, intCall(client, ZeekrMediaProtocol.CLIENT, 1))
-        assertEquals(5, sent.size)
+        assertArrayEquals(intArrayOf(), ZeekrMediaProtocol.call(client, ZeekrMediaProtocol.CLIENT, 11) { it.createIntArray() })
+        assertEquals(6, sent.size)
         assertEquals(0, intCall(client, ZeekrMediaProtocol.CLIENT, 36) { it.writeLong(4000L) })
+    }
+
+    @Test fun zcarplayProtobufHelpersMatchObservedWireFormat() {
+        assertArrayEquals(byteArrayOf(0x08, 0x06), ZeekrMediaProtocol.sourceTypeMessage(ZeekrMediaProtocol.SOURCE_ONLINE_MUSIC))
+        assertArrayEquals(byteArrayOf(0x08, 0x26), ZeekrMediaProtocol.sourceTypeMessage(ZeekrMediaProtocol.SOURCE))
+        val pkg = "com.fce.onlinemedia"
+        val fg = ZeekrMediaProtocol.setIsForegroundMessage(pkg, true)
+        assertArrayEquals(
+            byteArrayOf(0x0a, pkg.length.toByte()) + pkg.toByteArray(Charsets.UTF_8) + byteArrayOf(0x10, 0x01),
+            fg,
+        )
+        val bg = ZeekrMediaProtocol.setIsForegroundMessage(pkg, false)
+        assertArrayEquals(
+            byteArrayOf(0x0a, pkg.length.toByte()) + pkg.toByteArray(Charsets.UTF_8) + byteArrayOf(0x10, 0x00),
+            bg,
+        )
+        val callback = Binder()
+        val support = ZeekrCallbackBinder(ZeekrMediaProtocol.SUPPORT) { code, data, reply ->
+            assertEquals(3, code)
+            assertEquals(1, data.readInt())
+            assertEquals("mediacenter", data.readString())
+            assertEquals("ZeekrMediaCenterAPI", data.readString())
+            assertEquals("mediaCenterRequestPlay", data.readString())
+            assertNull(data.createByteArray())
+            assertNull(data.createByteArray())
+            assertSame(callback, data.readStrongBinder())
+            reply!!.writeNoException()
+            reply.writeInt(1)
+            reply.writeInt(200)
+            true
+        }
+        assertEquals(200, ZeekrMediaProtocol.route(support, "mediaCenterRequestPlay", null, callback, ZeekrMediaProtocol.SUPPORT))
     }
 
     @Test fun sourceSwitchIgnoresOwnUserAndEmptyOwnerAndAcceptsVehicleControls() {

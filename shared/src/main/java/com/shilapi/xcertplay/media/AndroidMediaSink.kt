@@ -289,6 +289,8 @@ class AndroidMediaSink(
     internal var detachGraceNanos = 500_000_000L
     private val mediaAudioTypes = mutableSetOf<AudioStreamId>()
     private val audioRenderers = ConcurrentHashMap<AudioStreamId, AudioRenderer>()
+    /** Set by [close]; audio callbacks still in flight from a stream's first packet are then no-ops. */
+    @Volatile private var audioClosed = false
     @Volatile private var navigationAttenuationDb = NavigationAudioGain.clamp(navigationAttenuationDb)
 
     /** Apply a saved Audio setting to existing navigation tracks without reconnecting CarPlay. */
@@ -577,12 +579,19 @@ class AndroidMediaSink(
     }
 
     override fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {
-        audioRenderer(id, format).start()
+        synchronized(this) {
+            if (audioClosed) return
+            val renderer = audioRenderer(id, format) ?: return
+            renderer.start()
+        }
         if (format.audioType == "media") updateMediaAudio(id, true)
     }
 
     override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
-        audioRenderer(id, format).submit(rtp, sample)
+        synchronized(this) {
+            if (audioClosed) return
+            audioRenderer(id, format)?.submit(rtp, sample)
+        }
     }
 
     override fun onAudioStopped(id: AudioStreamId) {
@@ -814,9 +823,14 @@ class AndroidMediaSink(
         // Audio workers close asynchronously; none may reacquire focus after their sink closes.
         audioFocusCoordinator.close()
         navigationPromptFocus.close()
-        audioRenderers.values.forEach(AudioRenderer::close)
-        audioRenderers.clear()
-        callEchoReferences.clear()
+        // With audioClosed set under the same lock, an audio callback still in flight (a stream's first
+        // packet can deliver onStarted/onRtp after AudioStream.close()) creates no renderer from here on.
+        synchronized(this) {
+            audioClosed = true
+            audioRenderers.values.forEach(AudioRenderer::close)
+            audioRenderers.clear()
+            callEchoReferences.clear()
+        }
         val hadMedia = synchronized(mediaAudioTypes) { mediaAudioTypes.isNotEmpty().also { mediaAudioTypes.clear() } }
         if (hadMedia) onMediaAudioChanged(false)
         closeMicrophones()
@@ -873,7 +887,8 @@ class AndroidMediaSink(
     ).also { if (startImmediately) it.start() }
 
     @Synchronized
-    private fun audioRenderer(id: AudioStreamId, format: AudioFormat): AudioRenderer {
+    private fun audioRenderer(id: AudioStreamId, format: AudioFormat): AudioRenderer? {
+        if (audioClosed) return null
         val existing = audioRenderers[id]
         if (existing?.format == format) return existing
         existing?.close()

@@ -43,6 +43,7 @@ internal class ZeekrMediaSource(
     private val main = Handler(android.os.Looper.getMainLooper())
     @Volatile private var directBound = false // changed on main; read when metadata arrives
     private var directAttempted = false // at most once per CarPlay session
+    private var coreAttempted = false // fallback attempt to CoreService
     private var router: IBinder? = null // worker only
     private var routerDescriptor = ZeekrMediaProtocol.CORE
     private var core: IBinder? = null // worker only, including the fields below
@@ -115,7 +116,10 @@ internal class ZeekrMediaSource(
         }
         override fun onBindingDied(name: ComponentName) {
             stopBinding()
-            if (!closed && !directBound) start()
+            if (!closed && !directBound) {
+                coreAttempted = false
+                startCore()
+            }
         }
         override fun onNullBinding(name: ComponentName) {
             note("CoreService returned null binding"); stopBinding(); startDirect()
@@ -134,7 +138,7 @@ internal class ZeekrMediaSource(
                 safely("direct media interface") {
                     if (service.interfaceDescriptor != ZeekrMediaProtocol.SUPPORT) {
                         note("direct media interface unsupported")
-                        main.post { stopDirectBinding() }
+                        main.post { stopDirectBinding(); startCore() }
                         return@safely
                     }
                     // Retire the CoreService generation before accepting direct callbacks.
@@ -159,20 +163,33 @@ internal class ZeekrMediaSource(
         override fun onNullBinding(name: ComponentName) {
             note("direct media returned null binding")
             stopDirectBinding()
+            startCore()
         }
     }
 
     private fun startDirect() {
         main.post {
-            if (closed || directAttempted) return@post
+            if (closed || directAttempted || directBound) return@post
             directAttempted = true
-            val intent = Intent("ecarx.xsf.ZEEKR_MEDIA_CENTER_SERVICE").setComponent(DIRECT_COMPONENT)
+            val intent = Intent("ecarx.xsf.ZEEKR_MEDIA_CENTER_SERVICE").setPackage("com.zeekr.mediacenter")
             directBound = runCatching {
                 context.packageManager.resolveService(intent, 0) != null &&
                     context.bindService(intent, directConnection, Context.BIND_AUTO_CREATE)
             }.onFailure { note("direct media bind failed: ${it.javaClass.simpleName}") }.getOrDefault(false)
             note(if (directBound) "binding direct media support" else "direct media support unavailable")
         }
+    }
+
+    private fun startCore() {
+        if (closed || bound || coreAttempted) return
+        coreAttempted = true
+        val intent = Intent().setComponent(COMPONENT)
+        bound = runCatching {
+            context.packageManager.resolveService(intent, 0) != null &&
+                context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        }
+            .onFailure { note("bind failed: ${it.javaClass.simpleName}") }.getOrDefault(false)
+        note(if (bound) "binding CoreService" else "CoreService unavailable")
     }
 
     private fun stopDirectBinding() {
@@ -189,13 +206,20 @@ internal class ZeekrMediaSource(
 
     fun start() {
         if (closed || bound || directBound) return
-        val intent = Intent().setComponent(COMPONENT)
-        bound = runCatching {
-            context.packageManager.resolveService(intent, 0) != null &&
-                context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        if (!directAttempted) {
+            directAttempted = true
+            val intent = Intent("ecarx.xsf.ZEEKR_MEDIA_CENTER_SERVICE").setPackage("com.zeekr.mediacenter")
+            directBound = runCatching {
+                context.packageManager.resolveService(intent, 0) != null &&
+                    context.bindService(intent, directConnection, Context.BIND_AUTO_CREATE)
+            }.onFailure { note("direct media bind failed: ${it.javaClass.simpleName}") }.getOrDefault(false)
+            if (directBound) {
+                note("binding direct media support")
+                return
+            }
+            note("direct media support unavailable; falling back to CoreService")
         }
-            .onFailure { note("bind failed: ${it.javaClass.simpleName}") }.getOrDefault(false)
-        if (bound) note("binding CoreService") else startDirect()
+        startCore()
     }
 
     override fun update(info: CarPlayNowPlaying, artwork: Bitmap?) {
@@ -219,8 +243,19 @@ internal class ZeekrMediaSource(
             val oldToken = token
             val oldMedia = media
             val oldCore = core
+            val oldRouter = router
+            val oldRouterDescriptor = routerDescriptor
             val oldListener = serviceListener
             invalidate() // also deletes the desktop startup entry
+            if (oldRouter != null && oldToken != null) safely("clear foreground") {
+                ZeekrMediaProtocol.route(
+                    oldRouter,
+                    "mediaCenterSetIsForeground",
+                    ZeekrMediaProtocol.setIsForegroundMessage(context.packageName, false),
+                    oldToken,
+                    oldRouterDescriptor,
+                )
+            }
             if (oldMedia != null && oldToken != null) safely("clear playback") {
                 ZeekrMediaProtocol.command(oldMedia, ZeekrMediaProtocol.MEDIA, 7) {
                     it.writeStrongBinder(oldToken); it.writeStrongBinder(playbackInfo)
@@ -239,8 +274,9 @@ internal class ZeekrMediaSource(
 
     override fun deactivate() { closed = true }
 
-    override fun select(source: Int, display: Int): Boolean = source == ZeekrMediaProtocol.SOURCE &&
-        display == 0 && control(epoch, CarPlayMediaButton.PLAY)
+    override fun select(source: Int, display: Int): Boolean =
+        (source == ZeekrMediaProtocol.SOURCE || source == ZeekrMediaProtocol.SOURCE_ONLINE_MUSIC) &&
+            display == 0 && control(epoch, CarPlayMediaButton.PLAY)
 
     private fun stopBinding() {
         if (bound) { runCatching { context.unbindService(connection) }; bound = false }
@@ -465,7 +501,9 @@ internal class ZeekrMediaSource(
             return@safely
         }
         val extension = createZeekrSelectionEndpoint { source, display ->
-            current() && source == ZeekrMediaProtocol.SOURCE && display == 0 && control(generation, CarPlayMediaButton.PLAY)
+            current() &&
+                (source == ZeekrMediaProtocol.SOURCE || source == ZeekrMediaProtocol.SOURCE_ONLINE_MUSIC) &&
+                display == 0 && control(generation, CarPlayMediaButton.PLAY)
         }
         safely("extension registration") {
             val extensionStatus = ZeekrMediaProtocol.route(service, "mediaCenterRegisterExtMediaClient", packageName, extension, routerDescriptor)
@@ -493,13 +531,38 @@ internal class ZeekrMediaSource(
 
     private fun ready() = safely("publish source") {
         if (token == null || media == null) return@safely
+        val sourceTypes = intArrayOf(ZeekrMediaProtocol.SOURCE, ZeekrMediaProtocol.SOURCE_ONLINE_MUSIC)
         safely("register source") {
-            mediaCommand(8) { it.writeIntArray(intArrayOf(ZeekrMediaProtocol.SOURCE)) }
+            mediaCommand(8) { it.writeIntArray(sourceTypes) }
         }
         safely("register source types") {
-            mediaCommand(32) { it.writeIntArray(intArrayOf(ZeekrMediaProtocol.SOURCE)) }
+            mediaCommand(32) { it.writeIntArray(sourceTypes) }
         }
-        note("source registered source=${ZeekrMediaProtocol.SOURCE}")
+        val service = router
+        val identity = token
+        if (service != null && identity != null) {
+            safely("route source types") {
+                ZeekrMediaProtocol.route(
+                    service,
+                    "mediaCenterUpdateSourceTypeList",
+                    ZeekrMediaProtocol.sourceTypeMessage(ZeekrMediaProtocol.SOURCE_ONLINE_MUSIC),
+                    identity,
+                    routerDescriptor,
+                )
+            }
+            safely("route media part register") {
+                ZeekrMediaProtocol.route(
+                    service,
+                    "mediaCenterMediaPartRegister",
+                    ZeekrMediaProtocol.stringMessage(
+                        """{"mediaContentTypeList":[6],"packageName":"${context.packageName}","sourceType":6}"""
+                    ),
+                    identity,
+                    routerDescriptor,
+                )
+            }
+        }
+        note("source registered source=${ZeekrMediaProtocol.SOURCE},${ZeekrMediaProtocol.SOURCE_ONLINE_MUSIC}")
         acquireMediaPart()
         // Registration must republish the last snapshot, even if auto-selection is disabled.
         worker.removeCallbacks(focusTick)
@@ -577,6 +640,29 @@ internal class ZeekrMediaSource(
     private fun claimSource() {
         mediaCommand(6)
         mediaCommand(9) { it.writeInt(ZeekrMediaProtocol.SOURCE) }
+        val service = router ?: return
+        val identity = token ?: return
+        safely("route request play") {
+            ZeekrMediaProtocol.route(service, "mediaCenterRequestPlay", null, identity, routerDescriptor)
+        }
+        safely("route current source type") {
+            ZeekrMediaProtocol.route(
+                service,
+                "mediaCenterUpdateCurrentSourceType",
+                ZeekrMediaProtocol.sourceTypeMessage(ZeekrMediaProtocol.SOURCE_ONLINE_MUSIC),
+                identity,
+                routerDescriptor,
+            )
+        }
+        safely("route set foreground") {
+            ZeekrMediaProtocol.route(
+                service,
+                "mediaCenterSetIsForeground",
+                ZeekrMediaProtocol.setIsForegroundMessage(context.packageName, true),
+                identity,
+                routerDescriptor,
+            )
+        }
     }
 
     /** Query who the media center currently has selected: self / other / empty. */

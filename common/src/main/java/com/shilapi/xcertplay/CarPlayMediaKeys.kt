@@ -473,6 +473,7 @@ internal object CarPlayMediaKeys {
     }
 
     private fun releaseLocked() {
+        carBluetoothPlayerFocus?.cancel()
         vehicleSource?.let { source -> source.deactivate(); mainHandler.post { source.close() } }
         vehicleSource = null
         focusOwner = null

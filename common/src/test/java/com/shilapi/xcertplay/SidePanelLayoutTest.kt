@@ -122,7 +122,31 @@ class SidePanelLayoutTest {
 
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
 
-        verify(controller, times(3)).showViewArea(anyInt())
+        verify(controller, times(3)).showViewArea(anyInt(), org.mockito.ArgumentMatchers.any())
+        assertEquals(false, get("sidePanelShown"))
+        assertEquals(View.GONE, panel.visibility)
+        assertFalse((get("mainHandler") as Handler).hasCallbacks(get("sidePanelTick") as Runnable))
+    }
+
+    @Test fun aViewAreaQueuedButFailedOnTheTouchWorkerIsRetriedAndClosesThePanel() {
+        val areas = CarPlayViewAreas.build(2560, 1440, CarPlayDock.AUTOMATIC, null, sidePanel = true)!!
+        set("sessionDisplay", CarPlaySessionDisplay(2560, 1440, Surface.ROTATION_0, true, true, 2560, 1440, areas))
+        val controller = mock(CarPlayController::class.java)
+        org.mockito.Mockito.`when`(controller.showViewArea(anyInt(), org.mockito.ArgumentMatchers.any()))
+            .thenAnswer { invocation ->
+                @Suppress("UNCHECKED_CAST")
+                (invocation.getArgument<(Boolean) -> Unit>(1))(false)
+                true
+            }
+        set("controller", controller)
+        panel.visibility = View.VISIBLE
+        set("sidePanelAreaForShow", true)
+        set("sidePanelAreaAttempts", 0)
+        (get("mainHandler") as Handler).postDelayed(get("sidePanelAreaRetry") as Runnable, 800L)
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
+
+        verify(controller, times(3)).showViewArea(anyInt(), org.mockito.ArgumentMatchers.any())
         assertEquals(false, get("sidePanelShown"))
         assertEquals(View.GONE, panel.visibility)
         assertFalse((get("mainHandler") as Handler).hasCallbacks(get("sidePanelTick") as Runnable))

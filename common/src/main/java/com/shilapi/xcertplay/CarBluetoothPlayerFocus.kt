@@ -45,6 +45,14 @@ internal class CarBluetoothPlayerFocus(
     }
 
     private var pending: Any? = null
+    private var browser: Browser? = null
+
+    /** Drops a request still waiting for its answer and closes its browser; a late callback is then ignored. */
+    fun cancel() {
+        pending = null
+        browser?.let { runCatching(it::disconnect) }
+        browser = null
+    }
 
     /** Asks once; a request still waiting for its answer is not doubled. [report] gets one line per request. */
     fun ask(reason: String, report: (String) -> Unit) {
@@ -52,11 +60,11 @@ internal class CarBluetoothPlayerFocus(
         val component = component(sdk)
         val attempt = Any()
         val prefix = "$PREFIX reason=$reason service=${component.className.substringAfterLast('.')}"
-        var browser: Browser? = null
         fun finish(result: String) {
             if (pending !== attempt) return
             pending = null
             browser?.let { runCatching(it::disconnect) }
+            browser = null
             report("$prefix result=$result")
         }
         val callbacks = object : Callbacks {
