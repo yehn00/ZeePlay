@@ -8,7 +8,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Version-v1.0.48-111111?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v1.0.49-111111?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Zeekr%208295%20%2F%208155-2b6cb0?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Size-~11%20MB%20R8-16A34A?style=flat-square" alt="APK Size" />
   <img src="https://img.shields.io/badge/Android-7.0%2B%20(API%2024--37)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android" />
@@ -107,10 +107,10 @@
 
 ## ⚔️ 与上游 ZeePlay 对比
 
-| 维度 | 上游 ZeePlay | ZeePlay 极氪版 (`v1.0.48+`) |
+| 维度 | 上游 ZeePlay | ZeePlay 极氪版 (`v1.0.49+`) |
 | --- | --- | --- |
 | 🎯 **适配重心** | 通用 Android / BYD 车机 | **极氪 8295 主测，代码兼容 8155**（免 ADB 侧载） |
-| 🏷 **版本体系** | 跟随上游 `0.2.xx` | 自 **`v1.0.48`** 起独立维护 |
+| 🏷 **版本体系** | 跟随上游 `0.2.xx` | 自 **`v1.0.49`** 起独立维护 |
 | 📦 **安装包体量** | 标准构建 | **~11 MB 单包（R8 加固）**，轻量高速 |
 | 🚗 **CarPlay Ultra** | 基础协议 | **实车打通原车车辆数据与空调** + Dock 自动避让 |
 | 🎧 **杜比 & 声学** | 常规音频链路 | **1–12 声道 10 段 EQ** · 7 预设 · SVC · 5.1/7.1 上混 |
@@ -170,9 +170,9 @@ ZeePlay/
 ## ❓ 常见问题
 
 <details>
-<summary><b>Q1：从旧版本（com.shihab.diplay.hudtest）升级到 1.0.48 需要卸载吗？</b></summary>
+<summary><b>Q1：从旧版本（com.shihab.diplay.hudtest）升级到 1.0.49 需要卸载吗？</b></summary>
 
-`v1.0.48`（`versionCode = 148`）已永久切换默认包名为 `com.fce.onlinemedia`，与旧包名 `com.shihab.diplay.hudtest` **不会覆盖、可共存**（确认正常后可自行卸载旧版）。若车机上此前装过同包名但不同签名的其他应用，需先卸载后再安装。
+`v1.0.49`（`versionCode = 149`）已永久切换默认包名为 `com.fce.onlinemedia`，与旧包名 `com.shihab.diplay.hudtest` **不会覆盖、可共存**（确认正常后可自行卸载旧版）。若车机上此前装过同包名但不同签名的其他应用，需先卸载后再安装。
 </details>
 
 <details>

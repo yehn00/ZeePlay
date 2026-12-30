@@ -45,23 +45,49 @@ internal object DiPlayBootstrap {
     }
 
     private fun install(context: Context, target: File, bundled: Map<String, ByteArray>) {
+        context.noBackupFilesDir.mkdirs()
         val staging = File(context.noBackupFilesDir, "offline-mfi-staging")
         staging.deleteRecursively()
-        check(staging.mkdirs()) { "Could not prepare local authentication" }
-        staging.setReadable(false, false); staging.setReadable(true, true)
-        staging.setExecutable(false, false); staging.setExecutable(true, true)
-        try {
+        val staged = runCatching {
+            check(staging.mkdirs()) { "Could not prepare local authentication" }
+            runCatching {
+                staging.setReadable(false, false); staging.setReadable(true, true)
+                staging.setExecutable(false, false); staging.setExecutable(true, true)
+            }
             for (name in FILES) {
                 val file = File(staging, name)
                 file.writeBytes(bundled.getValue(name))
-                file.setReadable(false, false); file.setReadable(true, true)
-                file.setWritable(false, false); file.setWritable(true, true)
+                runCatching {
+                    file.setReadable(false, false); file.setReadable(true, true)
+                    file.setWritable(false, false); file.setWritable(true, true)
+                }
             }
             LocalMfiAuthenticationClient.load(staging)
             if (target.exists() && !target.deleteRecursively()) {
-                error("Could not replace local authentication")
+                Log.w(TAG, "Could not replace local authentication directory before rename")
             }
-            check(staging.renameTo(target)) { "Could not install local authentication" }
+            staging.renameTo(target)
+        }.getOrElse { error ->
+            Log.w(TAG, "Staging local authentication failed; falling back to direct write", error)
+            false
+        }
+        try {
+            if (!staged) {
+                check(target.isDirectory || target.mkdirs()) { "Could not install local authentication" }
+                runCatching {
+                    target.setReadable(false, false); target.setReadable(true, true)
+                    target.setExecutable(false, false); target.setExecutable(true, true)
+                }
+                for (name in FILES) {
+                    val file = File(target, name)
+                    file.writeBytes(bundled.getValue(name))
+                    runCatching {
+                        file.setReadable(false, false); file.setReadable(true, true)
+                        file.setWritable(false, false); file.setWritable(true, true)
+                    }
+                }
+                LocalMfiAuthenticationClient.load(target)
+            }
         } finally {
             if (staging.exists()) staging.deleteRecursively()
         }

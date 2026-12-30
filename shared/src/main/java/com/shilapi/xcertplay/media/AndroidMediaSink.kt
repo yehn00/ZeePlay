@@ -305,6 +305,8 @@ class AndroidMediaSink(
         audioRenderers.values.forEach { it.setCallAttenuationDb(callAttenuationDb) }
     }
     private val microphoneUplinks = ConcurrentHashMap<AudioStreamId, MicrophoneUplink>()
+    /** Set by [close]; a start still queued then is dropped. */
+    @Volatile private var microphoneClosed = false
     private val audioModeLock = Any()
     private var communicationModeStream: AudioStreamId? = null
     private var callSpeaker: CallSpeaker? = null // guarded by audioModeLock
@@ -610,8 +612,20 @@ class AndroidMediaSink(
      * path (VOICE_COMMUNICATION pre-processing, voip_tx with an echo_ref input). Skipping that path there left
      * CarPlay calls with no echo cancelling at all once the Bluetooth pause became the Zeekr default.
      */
+    /**
+     * Queues the start on [MicrophoneLifecycleWorker]: it runs after every microphone stop asked for before it, so a
+     * new call never opens a recorder or enters communication mode before the previous call has let go of both.
+     * The caller, a downlink thread inside the engine's pending-microphone bin, never waits for it.
+     */
     override fun onMicrophoneStarted(id: AudioStreamId, config: MicrophoneConfig) {
-        // This callback runs on the downlink thread; microphone failures must not stop playback.
+        MicrophoneLifecycleWorker.execute { startMicrophone(id, config) }
+    }
+
+    /** On [MicrophoneLifecycleWorker]. */
+    private fun startMicrophone(id: AudioStreamId, config: MicrophoneConfig) {
+        // After close() nothing would stop it again.
+        if (microphoneClosed) return
+        // Microphone failures must not stop playback or later microphone work.
         try {
             val speakerphoneCall = config.audioType == "telephony" && callPlaysAsMedia()
             if (config.audioType == "telephony" && !speakerphoneCall) enterCommunicationMode(id)
@@ -628,17 +642,50 @@ class AndroidMediaSink(
         } catch (error: Exception) {
             Log.e("xcertplay-usb", "microphone start failed stream=$id", error)
             MicrophoneCaptureStats.reportStartFailure(config, error, onAudioDiagnostic)
-            onMicrophoneStopped(id)
+            stopMicrophone(id, System.nanoTime())
         }
     }
 
+    /**
+     * Queues the stop on [MicrophoneLifecycleWorker] and returns at once. The AirPlay control thread calls this while
+     * it answers TEARDOWN, and on #1172 stopping the recorder and restoring the audio mode took about 13 s, longer than
+     * the iPhone waits for the answer.
+     */
     override fun onMicrophoneStopped(id: AudioStreamId) {
+        val queuedNs = System.nanoTime()
+        MicrophoneLifecycleWorker.execute { stopMicrophone(id, queuedNs) }
+    }
+
+    /** On [MicrophoneLifecycleWorker]; [queuedNs] is when the stop was asked for. */
+    private fun stopMicrophone(id: AudioStreamId, queuedNs: Long) {
+        val startNs = System.nanoTime()
         try {
             microphoneUplinks.remove(id)?.close()
         } finally {
+            val recorderNs = System.nanoTime()
             restoreAudioMode(id)
+            reportSlowMicrophoneStop(id, queuedNs, startNs, recorderNs, System.nanoTime())
         }
     }
+
+    /**
+     * On #1172 the audio mode once came back about 13 s after the call's last audio, and the iPhone had ended the
+     * session by then. TEARDOWN no longer waits for the stop, but a slow one still delays the next call's microphone;
+     * this line says how long the recorder and the audio mode each took, and how long the stop waited behind earlier
+     * microphone work.
+     */
+    private fun reportSlowMicrophoneStop(id: AudioStreamId, queuedNs: Long, startNs: Long, recorderNs: Long, endNs: Long) {
+        if (endNs - startNs < SLOW_MICROPHONE_STOP_NS) return
+        val line = "Audio: slow microphone stop elapsedMs=${(endNs - startNs) / 1_000_000} " +
+            "recorderMs=${(recorderNs - startNs) / 1_000_000} modeMs=${(endNs - recorderNs) / 1_000_000} " +
+            "queuedMs=${(startNs - queuedNs) / 1_000_000} stream=$id"
+        Log.w("xcertplay-usb", line)
+        runCatching { onAudioDiagnostic(line) }
+    }
+
+    /** Waits until the microphone work queued before this call has run; for tests. */
+    internal fun awaitMicrophoneWork(timeoutMillis: Long = 5_000L): Boolean =
+        MicrophoneLifecycleWorker.runAndWait(timeoutMillis)
 
     /**
      * A call plays on the media output, without Android's call mode, while DiPlay has paused the car Bluetooth (no
@@ -772,12 +819,25 @@ class AndroidMediaSink(
         callEchoReferences.clear()
         val hadMedia = synchronized(mediaAudioTypes) { mediaAudioTypes.isNotEmpty().also { mediaAudioTypes.clear() } }
         if (hadMedia) onMediaAudioChanged(false)
-        try {
-            microphoneUplinks.values.forEach(MicrophoneUplink::close)
-        } finally {
-            microphoneUplinks.clear()
-            restoreAudioMode(null)
+        closeMicrophones()
+    }
+
+    /**
+     * Stops every microphone and gives the audio mode back after the microphone work already queued, and waits a
+     * bounded time for that. If the wait runs out it still happens, in order: the next sink's microphone work queues
+     * behind it on the same worker.
+     */
+    private fun closeMicrophones() {
+        microphoneClosed = true
+        val done = MicrophoneLifecycleWorker.runAndWait(CLOSE_MICROPHONE_WAIT_MILLIS) {
+            try {
+                microphoneUplinks.values.forEach(MicrophoneUplink::close)
+            } finally {
+                microphoneUplinks.clear()
+                restoreAudioMode(null)
+            }
         }
+        if (!done) Log.w("xcertplay-usb", "sink closed; microphone stop still running after ${CLOSE_MICROPHONE_WAIT_MILLIS}ms")
     }
 
     private fun videoDecoder(type: Int): VideoDecoder = synchronized(videoOwnershipLock) {
@@ -867,6 +927,9 @@ class AndroidMediaSink(
 
     private companion object {
         const val TELEPHONY_AUDIO_TYPE = "telephony"
+        const val SLOW_MICROPHONE_STOP_NS = 1_000_000_000L
+        /** How long [close] waits for the microphones to stop; see [closeMicrophones]. */
+        const val CLOSE_MICROPHONE_WAIT_MILLIS = 2_000L
     }
 }
 

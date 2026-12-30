@@ -1,18 +1,39 @@
 package com.shilapi.xcertplay
 
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.AssetManager
 import android.os.Looper
 import com.shilapi.xcertplay.airplay.*
+import com.shilapi.xcertplay.mfi.LocalMfiAuthenticationClient
 import com.shilapi.xcertplay.orchestration.*
 import com.shilapi.xcertplay.transport.Iap2IdentificationConfig
 import com.shilapi.xcertplay.transport.UsbDeviceId
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.math.BigInteger
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import java.util.Date
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
+import org.bouncycastle.asn1.ASN1Encodable
+import org.bouncycastle.asn1.ASN1Integer
+import org.bouncycastle.asn1.DERBitString
+import org.bouncycastle.asn1.DERSequence
+import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.asn1.x509.AlgorithmIdentifier
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
+import org.bouncycastle.asn1.x509.Time
+import org.bouncycastle.asn1.x509.V3TBSCertificateGenerator
+import org.bouncycastle.asn1.x9.X9ObjectIdentifiers
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -81,6 +102,63 @@ class DiPlayAuthenticationTest {
         val statuses = startAuthentication(MfiTarget.LOCAL)
         assertTrue(statuses.any { it is CarPlayStatus.Failed })
         assertFalse(statuses.contains(CarPlayStatus.WaitingForMfi))
+    }
+
+    @Test fun ensureInstallsOnFreshDirectoryAndRecoversFromCorruptData() {
+        val (keyBytes, certBytes) = syntheticP256Identity()
+        val assets = mock(AssetManager::class.java)
+        `when`(assets.open("offline-mfi/identity.pk8")).thenAnswer { ByteArrayInputStream(keyBytes) }
+        `when`(assets.open("offline-mfi/certificate.p7b")).thenAnswer { ByteArrayInputStream(certBytes) }
+        val customNoBackup = File(context.cacheDir, "bootstrap-test-${System.nanoTime()}").apply { deleteRecursively() }
+        val wrapped = object : ContextWrapper(context) {
+            override fun getAssets(): AssetManager = assets
+            override fun getNoBackupFilesDir(): File = customNoBackup
+        }
+        val target = File(customNoBackup, LocalMfiAuthenticationClient.DIRECTORY)
+        try {
+            // Fresh install when noBackupFilesDir does not exist yet.
+            DiPlayBootstrap.ensure(wrapped, MfiTarget.LOCAL)
+            assertArrayEquals(keyBytes, File(target, "identity.pk8").readBytes())
+            assertArrayEquals(certBytes, File(target, "certificate.p7b").readBytes())
+            LocalMfiAuthenticationClient.load(target)
+
+            // Reset ready flag and corrupt target; ensure() must replace and recover cleanly.
+            DiPlayBootstrap::class.java.getDeclaredField("ready").apply { isAccessible = true }
+                .setBoolean(null, false)
+            File(target, "identity.pk8").writeText("corrupt-key")
+            File(target, "certificate.p7b").writeText("corrupt-cert")
+
+            DiPlayBootstrap.ensure(wrapped, MfiTarget.LOCAL)
+            assertArrayEquals(keyBytes, File(target, "identity.pk8").readBytes())
+            assertArrayEquals(certBytes, File(target, "certificate.p7b").readBytes())
+            LocalMfiAuthenticationClient.load(target)
+        } finally {
+            customNoBackup.deleteRecursively()
+        }
+    }
+
+    private fun syntheticP256Identity(): Pair<ByteArray, ByteArray> {
+        val generator = KeyPairGenerator.getInstance("EC")
+        generator.initialize(ECGenParameterSpec("secp256r1"))
+        val pair = generator.generateKeyPair()
+        val algorithm = AlgorithmIdentifier(X9ObjectIdentifiers.ecdsa_with_SHA256)
+        val name = X500Name("CN=DiPlay synthetic test only")
+        val tbs = V3TBSCertificateGenerator().apply {
+            setSerialNumber(ASN1Integer(BigInteger.ONE))
+            setSignature(algorithm)
+            setIssuer(name)
+            setSubject(name)
+            setStartDate(Time(Date(0)))
+            setEndDate(Time(Date(4102444800000L)))
+            setSubjectPublicKeyInfo(SubjectPublicKeyInfo.getInstance(pair.public.encoded))
+        }.generateTBSCertificate()
+        val signer = Signature.getInstance("SHA256withECDSA")
+        signer.initSign(pair.private)
+        signer.update(tbs.encoded)
+        val certificate = DERSequence(arrayOf<ASN1Encodable>(
+            tbs, algorithm, DERBitString(signer.sign()),
+        )).encoded
+        return pair.private.encoded to certificate
     }
 
     // Authentication tests do not have a real SOME/IP service. Avoid starting a periodic OEM

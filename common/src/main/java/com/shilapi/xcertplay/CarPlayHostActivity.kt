@@ -576,6 +576,8 @@ open class CarPlayHostActivity : ComponentActivity() {
         }
     }
     private var activeDisplaySize: DisplaySize? = null
+    /** The full-screen window DiPlay last had in front, for a start while it is covered (see [startWindow]). */
+    private var frontWindow: CarPlayFrontWindow? = null
     private var pendingDisplaySize: DisplaySize? = null
     private var sessionDisplay: CarPlaySessionDisplay? = null
     private var touchOutsideContent = false
@@ -819,6 +821,32 @@ open class CarPlayHostActivity : ComponentActivity() {
         }
     }
     private var sidePanelShown = false
+    private var sidePanelAreaForShow = false
+    private var sidePanelAreaAttempts = 0
+    // The view-area command can be refused while the session's main-screen token is not ready yet
+    // (seen on the first open of a fresh session); the panel shows anyway and the command is retried
+    // with a short backoff until it lands or the panel's state changes. A show still refused after the
+    // last retry closes the panel again, so it does not stay over CarPlay, which kept the whole screen.
+    private val sidePanelAreaRetry = object : Runnable {
+        override fun run() {
+            if (sidePanelShown != sidePanelAreaForShow || sidePanelAreaAttempts >= SIDE_PANEL_AREA_RETRIES) return@run
+            sidePanelAreaAttempts++
+            if (sendSidePanelArea(sidePanelAreaForShow)) {
+                videoView?.let { updateVideoLayout(it.width, it.height) }
+                return@run
+            }
+            if (sidePanelAreaAttempts >= SIDE_PANEL_AREA_RETRIES) {
+                appendLog("Side panel ${if (sidePanelAreaForShow) "shown" else "hidden"}: view area still refused " +
+                    "after $SIDE_PANEL_AREA_RETRIES retries${if (sidePanelAreaForShow) "; panel closed" else ""}")
+                if (sidePanelAreaForShow) {
+                    resetSidePanel()
+                    videoView?.let { updateVideoLayout(it.width, it.height) }
+                }
+                return@run
+            }
+            mainHandler.postDelayed(this, sidePanelRetryDelay(sidePanelAreaAttempts))
+        }
+    }
     private val sidePanelTick = object : Runnable {
         override fun run() {
             refreshSidePanel()
@@ -1301,6 +1329,8 @@ open class CarPlayHostActivity : ComponentActivity() {
         CenterMapOverlay.onDiPlayScreenShown()
         LauncherBubble.attach(this)
         LauncherBubble.onAppScreenShown()
+        // Opt-in (#1450): with car Bluetooth audio, coming back while the iPhone plays brings the car's player back.
+        CarPlayMediaKeys.onCarPlayScreenShown()
         homeMonitor?.stop()
         homeScreenVisible = null
         // Read here so a change made in Settings applies when the projection comes back.
@@ -2391,7 +2421,46 @@ open class CarPlayHostActivity : ComponentActivity() {
     // DiPlay's side panel: placed over the part of the stream CarPlay leaves black (placeSidePanel), so it
     // follows the video when it is letterboxed; touches elsewhere still reach the gesture layer and CarPlay.
     private fun buildSidePanel(): LinearLayout {
-        val panel = LinearLayout(this).apply {
+        // Any child that takes touches (taps, long presses, scrolling) would hide them from the panel's own
+        // edge drag (onSidePanelTouch). A drag across the edge that faces CarPlay is taken back from them here
+        // once it passes the touch slop; a tap, a scroll or a held long press stays with them.
+        val panel = object : LinearLayout(this) {
+            private var edgeDown: MotionEvent? = null
+
+            override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        dropEdgeDown()
+                        if (sidePanelScreen != null && nearSidePanelEdge(this, event)) {
+                            showSidePanelGripHint()
+                            edgeDown = MotionEvent.obtain(event)
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val down = edgeDown ?: return false
+                        val dx = event.x - down.x
+                        val dy = event.y - down.y
+                        val moved = maxOf(Math.abs(dx), Math.abs(dy))
+                        if (moved <= ViewConfiguration.get(context).scaledTouchSlop) return false
+                        edgeDown = null
+                        // The first move past the slop decides: along the drag axis and before a long press,
+                        // it is the edge drag, started where the finger went down.
+                        val along = Math.abs(if (sidePanelEdge == Gravity.TOP) dy else dx)
+                        val quick = event.eventTime - down.eventTime < ViewConfiguration.getLongPressTimeout()
+                        val taken = along >= moved && quick && onSidePanelTouch(this, down)
+                        down.recycle()
+                        return taken
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> dropEdgeDown()
+                }
+                return false
+            }
+
+            private fun dropEdgeDown() {
+                edgeDown?.recycle()
+                edgeDown = null
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             isClickable = true
@@ -2469,12 +2538,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 // Only a touch near that edge drags; the rest of the panel keeps its taps.
-                val distance = when (sidePanelEdge) {
-                    Gravity.TOP -> event.y
-                    Gravity.END -> panel.width - event.x
-                    else -> event.x
-                }
-                if (distance > dp(56)) return false
+                if (!nearSidePanelEdge(panel, event)) return false
                 showSidePanelGripHint()
                 val edge = when (sidePanelEdge) {
                     Gravity.TOP -> params.topMargin.toFloat()
@@ -2526,6 +2590,16 @@ open class CarPlayHostActivity : ComponentActivity() {
             }
         }
         return false
+    }
+
+    // Whether a touch on the panel is close enough to the edge that faces CarPlay to drag that edge.
+    private fun nearSidePanelEdge(panel: View, event: MotionEvent): Boolean {
+        val distance = when (sidePanelEdge) {
+            Gravity.TOP -> event.y
+            Gravity.END -> panel.width - event.x
+            else -> event.x
+        }
+        return distance <= dp(56)
     }
 
     private fun showSidePanelGripHint() {
@@ -2900,16 +2974,48 @@ open class CarPlayHostActivity : ComponentActivity() {
         mainHandler.post(sidePanelBlurEnd)
     }
 
-    private fun showSidePanel(show: Boolean) {
-        val areas = sessionDisplay?.viewAreas ?: return
-        val view = videoView ?: return
+    private fun sendSidePanelArea(show: Boolean): Boolean {
+        val areas = sessionDisplay?.viewAreas ?: return false
+        val view = videoView ?: return false
         val split = isMultiWindowActive()
         val portrait = if (split) screenPortrait() else view.height > view.width
-        val target = if (show) areas.sidePanel(portrait, SidePanelSettings.sixths(this)) else areas.indexFor(view.width, view.height, split, portrait)
+        val target = if (show) areas.sidePanel(portrait, SidePanelSettings.sixths(this))
+            else areas.indexFor(view.width, view.height, split, portrait)
         val sent = target != null && controller?.showViewArea(target) == true
         appendLog("Side panel ${if (show) "shown" else "hidden"}: view area $target sent=$sent")
-        if (!sent || target == null) return
-        areas.use(target)
+        if (sent) areas.use(target)
+        return sent
+    }
+
+    private fun sidePanelRetryDelay(attempt: Int): Long = 800L * attempt
+
+    private fun showSidePanel(show: Boolean) {
+        if (sessionDisplay?.viewAreas == null) return
+        val view = videoView ?: return
+        val sent = sendSidePanelArea(show)
+        sidePanelAreaForShow = show
+        sidePanelAreaAttempts = 0
+        mainHandler.removeCallbacks(sidePanelAreaRetry)
+        if (!sent) {
+            if (show) {
+                sidePanelShown = true
+                sidePanel?.visibility = View.VISIBLE
+                mainHandler.removeCallbacks(sidePanelTick)
+                startSidePanelTyres()
+                sidePanelTick.run()
+                showSidePanelGripHint()
+                mainHandler.postDelayed(sidePanelAreaRetry, sidePanelRetryDelay(1))
+                updateVideoLayout(view.width, view.height)
+            } else {
+                sidePanelShown = false
+                sidePanel?.visibility = View.GONE
+                mainHandler.removeCallbacks(sidePanelTick)
+                com.shilapi.xcertplay.hud.BydTyreStatus.stop()
+                mainHandler.postDelayed(sidePanelAreaRetry, sidePanelRetryDelay(1))
+                updateVideoLayout(view.width, view.height)
+            }
+            return
+        }
         sidePanelShown = show
         sidePanel?.visibility = if (show) View.VISIBLE else View.GONE
         mainHandler.removeCallbacks(sidePanelTick)
@@ -2921,7 +3027,9 @@ open class CarPlayHostActivity : ComponentActivity() {
 
     private fun resetSidePanel() {
         sidePanelShown = false
+        sidePanelAreaAttempts = 0
         sidePanel?.visibility = View.GONE
+        mainHandler.removeCallbacks(sidePanelAreaRetry)
         mainHandler.removeCallbacks(sidePanelTick)
         com.shilapi.xcertplay.hud.BydTyreStatus.stop()
         videoView?.let { placeSidePanelTab(it.width, it.height) }
@@ -2936,6 +3044,7 @@ open class CarPlayHostActivity : ComponentActivity() {
     private fun releaseSidePanelEffects() {
         dropHeldSidePanelTabTouch()
         sidePanelTabToCarPlay = false
+        mainHandler.removeCallbacks(sidePanelAreaRetry)
         mainHandler.removeCallbacks(sidePanelGripFade)
         mainHandler.removeCallbacks(sidePanelTabFade)
         mainHandler.removeCallbacks(sidePanelBlurEnd)
@@ -6123,7 +6232,9 @@ open class CarPlayHostActivity : ComponentActivity() {
         controller = next
         resetSidePanel() // a new session starts without the side panel
         updateClusterMapShown()
-        CarPlayMediaKeys.attach(this, next)
+        // Capture this session's log, as the sink's diagnostics do.
+        val mediaKeysLog = sessionLog
+        CarPlayMediaKeys.attach(this, next) { line -> AsyncDiagnosticLog.append(mediaKeysLog, line) }
         if (airPlayConfig.videoInCar) attachVideoInCar(next)
         val display = CarPlaySessionDisplay(
             airPlayConfig.main.widthPixels, airPlayConfig.main.heightPixels,
@@ -6260,6 +6371,7 @@ open class CarPlayHostActivity : ComponentActivity() {
             return
         }
         activeDisplaySize = size
+        noteFrontWindow(size)
         recordDetectedMaximum(size)
         updateResolutionMenu()
         if (previous == null) {
@@ -6354,6 +6466,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         // The same whole-screen area without a turn (a camera window, say) keeps the usual handling.
         if (!turned && target == areas.current && areas.kindOf(target) == CarPlayViewAreas.Kind.FULL_SCREEN) return false
         activeDisplaySize = size
+        noteFrontWindow(size)
         sessionDisplay = display.copy(rotation = displayRotation())
         val sent = if (target == areas.current) true else controller?.showViewArea(target) == true
         if (sent) areas.use(target)
@@ -6508,7 +6621,33 @@ open class CarPlayHostActivity : ComponentActivity() {
         ) {
             return
         }
-        startCarPlay(size)
+        startCarPlay(startWindow(size))
+    }
+
+    /** Remembers [size] as DiPlay's full-screen window when DiPlay is in front on the main display. */
+    private fun noteFrontWindow(size: DisplaySize) {
+        if (!hostAppearanceResumed || temporarySystemBarsVisible || sharedWindowPlace() != null) return
+        frontWindow = CarPlayFrontWindow(size.width, size.height, displayRotation(), hideTopBar, hideBottomBar)
+    }
+
+    /**
+     * The window a new session starts in. Covered by another app or off screen, DiPlay's full-screen window
+     * shrinks as the system bars come back for the app in front (DiLink 2.0: 1920x1080 -> 1920x952). A start
+     * then, a wireless reconnect for example, takes the window DiPlay last had in front instead, or the
+     * driver's return reconnects once more only to grow the canvas (#1219). In front, in multi-window or in a
+     * launcher's window on another display, the window is used as it is, and nothing waits.
+     */
+    private fun startWindow(size: DisplaySize): DisplaySize {
+        if (hostAppearanceResumed || sharedWindowPlace() != null) return size
+        // The screen-shape fit measures the window on screen, which a covered window cannot give for another size.
+        if (AirPlayPersistence.loadFitScreenShape(this)) return size
+        val front = frontWindow ?: return size
+        if (!front.replaces(size.width, size.height, displayRotation(), hideTopBar, hideBottomBar)) return size
+        val message = "DiPlay is not in front; starting at its full window ${front.width}x${front.height}, " +
+            "not the covered ${size.width}x${size.height}"
+        appendLog(message)
+        Log.i(TAG, message)
+        return DisplaySize(front.width, front.height)
     }
 
     private fun reconnectAfterLoss(
@@ -7643,6 +7782,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         const val CLUSTER_SMALL_WINDOW_ON = 1
         const val CLUSTER_SMALL_WINDOW_AUTO = 2
         const val SIDE_PANEL_REFRESH_MILLIS = 5_000L
+        private const val SIDE_PANEL_AREA_RETRIES = 3
         /** CarPlay's share past which letting go of the panel edge closes the panel: halfway from two thirds to all. */
         const val SIDE_PANEL_CLOSE_SHARE = 5f / 6f
         /** How long the last picture may stand in for the video after returning, and the wait to copy it. */
@@ -7724,6 +7864,26 @@ internal data class CarPlaySessionDisplay(
     /** Whether the status bar was on screen when the session started, or null when unknown. */
     val statusBarShown: Boolean? = null,
 )
+
+/** DiPlay's full-screen window on the main display as it was last in front, with the screen turn and bars then. */
+internal data class CarPlayFrontWindow(
+    val width: Int,
+    val height: Int,
+    val rotation: Int,
+    val hideTopBar: Boolean,
+    val hideBottomBar: Boolean,
+) {
+    /**
+     * Whether a session that starts while DiPlay is not in front should use this window rather than the
+     * [width]x[height] one it has now: the screen has not turned and the saved bars are the same, so the
+     * smaller window is only the system bars shown for the app in front (#1219). A window that grew, or a
+     * turned screen, keeps its own size.
+     */
+    fun replaces(width: Int, height: Int, rotation: Int, hideTopBar: Boolean, hideBottomBar: Boolean): Boolean =
+        width > 0 && height > 0 && rotation == this.rotation &&
+            hideTopBar == this.hideTopBar && hideBottomBar == this.hideBottomBar &&
+            width <= this.width && height <= this.height && (width < this.width || height < this.height)
+}
 
 /**
  * The driver keeps the status bar, and another window (the head unit's reversing camera) hid it: the window

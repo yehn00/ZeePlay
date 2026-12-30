@@ -422,7 +422,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         applyWindowAppearance()
         setupError = runCatching { DiPlayBootstrap.ensure(this, AirPlayPersistence.loadMfiTarget(this)) }.exceptionOrNull()?.let {
             android.util.Log.e("DiPlaySetup", "CarPlay authentication could not be loaded", it)
-            getString(R.string.setup_error_auth)
+            "${getString(R.string.setup_error_auth)} (${it.javaClass.simpleName}: ${it.message?.take(120) ?: "unknown"})"
         }
         pendingCarHotspotSetup = savedInstanceState?.getBoolean("pending_car_hotspot") ?: false
         bydVehicleAdvancedExpanded = savedInstanceState?.getBoolean("byd_vehicle_advanced") ?: false
@@ -1310,7 +1310,11 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         val twoColumns = isExpandedSettingsLayout && resources.configuration.let {
             SettingsLayoutPolicy.overviewHasTwoColumns(it.screenWidthDp, it.fontScale)
         }
-        if (twoColumns) {
+        if (twoColumns && BuildConfig.IS_ZEEKR) {
+            // The Zeekr sidebar already lists every category persistently, so skip the duplicate card list.
+            content.addView(settingsSectionHeading(R.string.settings_quick_settings))
+            content.addView(quickSettingsCard(), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(SETTINGS_BLOCK_GAP_DP) })
+        } else if (twoColumns) {
             val columns = row().apply { gravity = Gravity.TOP }
             val setup = column()
             setup.addView(settingsSectionHeading(R.string.settings_your_setup))
@@ -1894,7 +1898,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                     AirPlayPersistence.saveMfiTarget(this, target)
                     setupError = runCatching { DiPlayBootstrap.ensure(this, target) }.exceptionOrNull()?.let {
                         android.util.Log.e("DiPlaySetup", "CarPlay authentication could not be loaded", it)
-                        getString(R.string.setup_error_auth)
+                        "${getString(R.string.setup_error_auth)} (${it.javaClass.simpleName}: ${it.message?.take(120) ?: "unknown"})"
                     }
                 }
                 card.addView(label(getString(R.string.settings_mfi_target_description), 14, MUTED))
@@ -2292,6 +2296,12 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             reconnectingToggle(card, getString(R.string.settings_car_bluetooth_audio), getString(R.string.settings_car_bluetooth_audio_description),
                 AirPlayPersistence.loadCarBluetoothAudio(this)) {
                 AirPlayPersistence.saveCarBluetoothAudio(this, it)
+            }
+            // Read at each use (#1450), so it needs no reconnect.
+            toggle(card, getString(R.string.settings_car_bluetooth_music_focus),
+                getString(R.string.settings_car_bluetooth_music_focus_description),
+                AirPlayPersistence.loadCarBluetoothMusicFocus(this)) {
+                AirPlayPersistence.saveCarBluetoothMusicFocus(this, it)
             }
             toggle(card, getString(R.string.settings_car_music_link_drop), getString(R.string.settings_car_music_link_drop_description),
                 AirPlayPersistence.loadCarMusicLinkDrop(this)) {
