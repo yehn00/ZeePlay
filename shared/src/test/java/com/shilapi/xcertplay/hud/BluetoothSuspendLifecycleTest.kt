@@ -344,6 +344,25 @@ class BluetoothSuspendLifecycleTest {
         assertTrue(commands.isEmpty())
     }
 
+    @Test fun defaultUnsetBtSuspendPreferenceDoesNotPauseCarBluetooth() {
+        val journal = Journal(); var enabled: Boolean? = true
+        val commands = mutableListOf<Boolean>()
+        val lease = BluetoothSuspendLease(journal, { enabled }, { commands += it; enabled = it }, { enabled == it })
+        leaseField.set(null, lease)
+        val controller = controller { real ->
+            real.edit().remove("bt_suspend_during_carplay").commit()
+            real
+        }
+        val session = session()
+        CarPlayController::class.java.getDeclaredField("activeSession").apply { isAccessible = true }.set(controller, session)
+        val listener = CarPlayController::class.java.getDeclaredField("sessionListener").apply { isAccessible = true }
+            .get(controller) as AirPlaySessionListener
+        listener.onSessionActive(session)
+        worker.submit {}.get(2, TimeUnit.SECONDS)
+        assertFalse(BydBluetoothSuspend.isSuspendedByUs(app))
+        assertTrue(commands.isEmpty())
+    }
+
     @Test fun aSessionThatEndsBeforeThePauseGuardNeverKeepsThePause() {
         val journal = Journal(); var enabled: Boolean? = true
         val commands = mutableListOf<Boolean>()

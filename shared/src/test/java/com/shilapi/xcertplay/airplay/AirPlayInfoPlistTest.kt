@@ -643,4 +643,19 @@ class AirPlayInfoPlistTest {
         assertEquals(0x70004154, telephony(on.forTransport(wireless = true))["audioInputFormats"])
         assertEquals(on.copy(callAtCallRate = false), on.forTransport(wireless = true))
     }
+
+    @Test
+    fun altScreenIsEnabledWheneverClusterOrHudDisplayIsDeclared() {
+        val mainOnly = AirPlayConfig(
+            deviceName = "test",
+            deviceId = "02:00:00:00:00:02",
+            btMac = "02:00:00:00:00:02",
+            sourceVersion = "366.0",
+            main = AirPlayDisplayConfig(widthPixels = 1280, heightPixels = 720),
+        )
+        assertFalse("altScreen" in setupEnabledFeatures(mainOnly, listOf("altScreen")))
+        assertTrue("altScreen" in setupEnabledFeatures(mainOnly.copy(hudMap = true), listOf("altScreen")))
+        assertTrue("altScreen" in setupEnabledFeatures(mainOnly.copy(hudCard = true), listOf("altScreen")))
+        assertTrue("altScreen" in setupEnabledFeatures(twoDisplayConfig(), listOf("altScreen")))
+    }
 }

@@ -16,12 +16,25 @@ import com.shilapi.xcertplay.host.R
 /** Keeps an explicitly started connection alive when another car app is in the foreground. */
 class DiPlaySessionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        // Promote immediately on Android 8+ so a rapid ACTION_STOP or stopService()
+        // racing behind startForegroundService() never triggers ForegroundServiceDidNotStartInTimeException.
+        promoteForeground()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        promoteForeground()
         if (intent?.action == ACTION_STOP) {
             CarPlayBackgroundSession.stop()
             stopSelf()
             return START_NOT_STICKY
         }
+        return START_NOT_STICKY
+    }
+
+    private fun promoteForeground() {
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "CarPlay connection", NotificationManager.IMPORTANCE_LOW))
@@ -52,7 +65,6 @@ class DiPlaySessionService : Service() {
             }
             startForeground(1, notification, types)
         } else startForeground(1, notification)
-        return START_NOT_STICKY
     }
     override fun onTaskRemoved(rootIntent: Intent?) {
         // BYD's recents force-stops the package ~10 ms after removing the task: end guidance first.

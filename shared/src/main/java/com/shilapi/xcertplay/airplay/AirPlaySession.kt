@@ -1422,7 +1422,7 @@ internal fun setupEnabledFeatures(config: AirPlayConfig, proposed: List<*>?): Li
     if (config.hevc) features.add("hevc")
     features.add("iAPChannel")
     features.add("viewAreas")
-    if (config.cluster != null) features.add("altScreen")
+    if (config.cluster != null || config.hudCard || config.hudMap) features.add("altScreen")
     if (config.main.useIphoneCornerMask && proposed.orEmpty().contains("cornerMasks")) features.add("cornerMasks")
     if (config.videoInCar && proposed.orEmpty().contains(VideoInCar.FEATURE)) features.add(VideoInCar.FEATURE)
     if (config.bufferedAudioOutputEnabled && proposed.orEmpty().contains(MAIN_BUFFERED_FEATURE)) features.add(MAIN_BUFFERED_FEATURE)

@@ -457,7 +457,7 @@ class CarPlayController(
             activeSession = session
             if (!closed && config.transport == CarPlayTransport.WIRELESS) wirelessPerformanceLock.acquire()
             val btPrefs = appContext.getSharedPreferences("xcertplay_airplay", android.content.Context.MODE_PRIVATE)
-            if (btPrefs.getBoolean("bt_suspend_during_carplay", com.shilapi.xcertplay.SharedEdition.ZEEKR)) {
+            if (btPrefs.getBoolean("bt_suspend_during_carplay", false)) {
                 // close() marks [closed], and a closing session marks itself before onSessionEnded
                 // clears it, ahead of each resume; the pause checks all three under resume's lock.
                 BydBluetoothSuspend.suspend(appContext, this@CarPlayController, btSuspendDelayMs(btPrefs),
@@ -729,24 +729,15 @@ class CarPlayController(
     }
 
     /** Moves CarPlay on the main screen to its declared view area [index], for example another dock edge. */
-    fun showViewArea(index: Int): Boolean = showViewArea(index, null)
-
-    /**
-     * As [showViewArea]; [onResult] receives the actual send result from the touch worker, so a caller does not
-     * mistake queueing for a sent command. Returns false when the command could not be queued at all.
-     */
-    fun showViewArea(index: Int, onResult: ((Boolean) -> Unit)?): Boolean {
+    fun showViewArea(index: Int): Boolean {
         if (closed) return false
         val session = activeSession ?: return false
         val token = session.mainScreenSessionToken() ?: return false
         return try {
             touchExecutor.execute {
-                var sent = false
                 if (!closed && activeSession === session && session.mainScreenSessionToken() === token) {
-                    sent = session.showViewArea(index)
+                    debugLog("View area $index sent=${session.showViewArea(index)}")
                 }
-                debugLog("View area $index sent=$sent")
-                onResult?.invoke(sent)
             }
             true
         } catch (_: Exception) {
