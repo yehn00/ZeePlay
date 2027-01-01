@@ -1328,6 +1328,14 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             // single-column widths, so the overview never repeats those destinations as cards.
             content.addView(settingsSectionHeading(R.string.settings_quick_settings))
             content.addView(quickSettingsCard(), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(SETTINGS_BLOCK_GAP_DP) })
+            section(content, getString(R.string.settings_reset_defaults_title)) { card ->
+                card.addView(button(getString(R.string.settings_reset_defaults_button), false) {
+                    confirmResetToOptimalDefaults()
+                }, settingsButtonLayout())
+                card.addView(label(getString(R.string.settings_reset_defaults_description), 14, MUTED).apply {
+                    setPadding(0, dp(10), 0, 0)
+                })
+            }
         } else if (twoColumns) {
             val columns = row().apply { gravity = Gravity.TOP }
             val setup = column()
@@ -2821,7 +2829,11 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         }
         section(content, getString(R.string.backup_title)) { card ->
             card.addView(button(getString(R.string.backup_open), false) { openBackup() }, settingsButtonLayout())
-            card.addView(label(getString(R.string.backup_open_description), 14, MUTED).apply { setPadding(0, dp(10), 0, 0) })
+            card.addView(label(getString(R.string.backup_open_description), 14, MUTED).apply { setPadding(0, dp(10), 0, dp(16)) })
+            card.addView(button(getString(R.string.settings_reset_defaults_button), false) {
+                confirmResetToOptimalDefaults()
+            }, settingsButtonLayout())
+            card.addView(label(getString(R.string.settings_reset_defaults_description), 14, MUTED).apply { setPadding(0, dp(10), 0, 0) })
         }
         if (BuildConfig.IS_ZEEKR) {
             section(content, getString(R.string.about_zeekr_adaptation)) { card ->
@@ -2856,6 +2868,20 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     }
 
     private enum class UpdateStage { IDLE, CHECKING, AVAILABLE, DOWNLOADING, VERIFYING, READY, FAILED }
+
+    private fun confirmResetToOptimalDefaults() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.settings_reset_defaults_title)
+            .setMessage(R.string.settings_reset_defaults_confirm_message)
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.settings_reset_defaults_confirm) { _, _ ->
+                AirPlayPersistence.resetToOptimalDefaults(this)
+                markReconnectNeeded()
+                toast(getString(R.string.settings_reset_defaults_done))
+                render()
+            }
+            .show()
+    }
 
     private fun openBackup(from: SettingsCategory = SettingsCategory.ABOUT) {
         backupOpenedFrom = from
