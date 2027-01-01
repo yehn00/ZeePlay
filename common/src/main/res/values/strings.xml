@@ -1189,4 +1189,10 @@ Remote-repository credit: the ZeePlay remote repository provides the Zeekr OS in
     <string name="zeekr_hotspot_hint_manual">Car hotspot · Turn on the hotspot inside the car\'s Screen Cast app and make sure its SSID and password match below (otherwise CarPlay stays stuck connecting).</string>
     <string name="zeekr_hotspot_dialog_warning">Important: Connect to the hotspot inside the car\'s Screen Cast app and set its SSID and password to match exactly (case-sensitive, no spaces), otherwise CarPlay will stay stuck on \"Connecting to CarPlay\".</string>
     <string name="waiting_iphone_join_hotspot_hint">Bluetooth connected, waiting for iPhone to join hotspot “%1$s”… If it stays here, make sure the car’s Screen Cast hotspot is on with the exact same name and password.</string>
+    <string name="settings_reset_defaults_title">Restore optimal defaults</string>
+    <string name="settings_reset_defaults_button">Reset to recommended settings</string>
+    <string name="settings_reset_defaults_description">Restores display latency, frame rate, audio, CarPlay Ultra, cluster map, and Bluetooth settings to our recommended defaults while keeping your paired iPhone and hotspot details.</string>
+    <string name="settings_reset_defaults_confirm_message">Display (low-latency direct output, 60 fps, HEVC, split screen), audio (300 ms buffer, spatial audio, 10-band EQ, SVC), CarPlay Ultra, cluster map, and Bluetooth preferences will be restored to recommended defaults.\n\nYour paired iPhone and saved hotspot name/password will be preserved.</string>
+    <string name="settings_reset_defaults_confirm">Reset now</string>
+    <string name="settings_reset_defaults_done">Restored optimal defaults; reconnect CarPlay to apply</string>
 </resources>

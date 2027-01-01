@@ -955,8 +955,8 @@ object AirPlayPersistence {
 
     fun loadSmoothVideo(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        // Smooth and Direct are mutually exclusive; Direct explicitly on wins over Smooth default.
-        return prefs.getBoolean(KEY_SMOOTH_VIDEO, true) && !prefs.getBoolean(KEY_DIRECT_VIDEO_OUTPUT, false)
+        val defaultSmooth = !com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR
+        return prefs.getBoolean(KEY_SMOOTH_VIDEO, defaultSmooth) && !loadDirectVideoOutput(context)
     }
 
     fun saveSmoothVideo(context: Context, enabled: Boolean) {
@@ -974,8 +974,15 @@ object AirPlayPersistence {
             .putBoolean(KEY_MTK_DECODER_TUNING, enabled).apply()
     }
 
-    fun loadDirectVideoOutput(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_DIRECT_VIDEO_OUTPUT, false)
+    fun loadDirectVideoOutput(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.contains(KEY_DIRECT_VIDEO_OUTPUT)) {
+            return prefs.getBoolean(KEY_DIRECT_VIDEO_OUTPUT, false)
+        }
+        // Zeekr 8295 hardware decoding takes ~8–12 ms; default to zero-queue direct output instead of
+        // Smooth Video's 140–200 ms pacing buffer unless the driver explicitly turned Smooth Video on.
+        return com.shilapi.xcertplay.host.BuildConfig.IS_ZEEKR && !prefs.getBoolean(KEY_SMOOTH_VIDEO, false)
+    }
 
     fun saveDirectVideoOutput(context: Context, enabled: Boolean) {
         val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_DIRECT_VIDEO_OUTPUT, enabled)
@@ -1930,4 +1937,51 @@ object AirPlayPersistence {
 
     private fun safeAreaKey(widthPixels: Int, heightPixels: Int): String =
         "$SAFE_AREA_KEY_PREFIX${widthPixels}x$heightPixels"
+
+    /**
+     * Resets all display, latency, audio, vehicle and HUD preferences back to this edition's
+     * optimal defaults while strictly preserving paired iPhone identity/pairing records and saved
+     * hotspot/Wi-Fi connection credentials.
+     */
+    fun resetToOptimalDefaults(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val edit = prefs.edit()
+        for (key in prefs.all.keys) {
+            if (!isPreservedOnReset(key)) edit.remove(key)
+        }
+        edit.putBoolean(KEY_LEGACY_DEFAULTS_MIGRATED, true)
+        edit.commit()
+
+        // Reset auxiliary display/HUD/dock preference files back to optimal defaults.
+        context.getSharedPreferences("zeekr_hud", Context.MODE_PRIVATE).edit().clear().commit()
+        context.getSharedPreferences("diplay_carplay_dock", Context.MODE_PRIVATE).edit().clear().commit()
+        SplitScreenSettings.setEnabled(context, true)
+
+        // Sync live DSP statics immediately so changes take effect without restarting the process.
+        val eqPresets = com.shilapi.xcertplay.media.ZeekrEqProcessor.Preset.entries
+        val surroundModes = com.shilapi.xcertplay.media.SurroundUpmixer.Mode.entries
+        com.shilapi.xcertplay.media.ZeekrEqProcessor.defaultEnabled = loadZeekrEqEnabled(context)
+        com.shilapi.xcertplay.media.ZeekrEqProcessor.defaultPreset =
+            eqPresets[loadZeekrEqPreset(context).coerceIn(eqPresets.indices)]
+        com.shilapi.xcertplay.media.ZeekrEqProcessor.svcEnabled = loadZeekrEqSvcEnabled(context)
+        com.shilapi.xcertplay.media.SurroundUpmixer.defaultMode =
+            surroundModes[loadSurroundUpmixMode(context).coerceIn(surroundModes.indices)]
+    }
+
+    private fun isPreservedOnReset(key: String): Boolean =
+        key == KEY_LEGACY_DEFAULTS_MIGRATED ||
+            key == KEY_WIRELESS_ENABLED ||
+            key == KEY_WIRELESS_HOTSPOT_MODE ||
+            key == KEY_WIFI_P2P_PREFERRED_CHANNEL ||
+            key == KEY_MFI_TARGET ||
+            key == KEY_MFI_I2C_PATH ||
+            key.startsWith("identity_") ||
+            key.startsWith("pairing_") ||
+            key.startsWith("pairing.") ||
+            key.startsWith("lockdown_") ||
+            key.startsWith("lockdown.") ||
+            key.startsWith("manual_hotspot_") ||
+            key.startsWith("existing_wifi_") ||
+            key.startsWith("car_hotspot_") ||
+            key.startsWith("remote_mfi_")
 }

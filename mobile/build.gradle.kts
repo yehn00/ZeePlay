@@ -26,8 +26,8 @@ android {
         applicationId = zeekrAppIdOverride ?: if (edition == "zeekr") "com.fce.onlinemedia" else "com.shihab.diplay"
         minSdk = 24
         targetSdk = 37
-        versionCode = if (edition == "zeekr") 153 else 41
-        versionName = (if (edition == "zeekr") "1.0.53" else "0.2.22") + editionConfig.getValue("versionNameSuffix")
+        versionCode = if (edition == "zeekr") 154 else 41
+        versionName = (if (edition == "zeekr") "1.0.54" else "0.2.22") + editionConfig.getValue("versionNameSuffix")
         if (edition == "zeekr") {
             manifestPlaceholders["editionApplicationLabel"] = editionConfig.getValue("applicationLabel")
         }
