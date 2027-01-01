@@ -1153,4 +1153,5 @@
     <string name="spatial_audio">杜比 5.1 空间音频</string>
     <string name="spatial_audio_description">为缓冲音乐提供 APAC / Dolby 5.1 空间音频，不可用时自动回落立体声 AAC。下次连接生效。</string>
     <string name="spatial_audio_status">当前协商：%1$s</string>
+    <string name="waiting_iphone_join_hotspot_hint">蓝牙已握手，正等待 iPhone 加入热点「%1$s」… 若持续未进入，请确认车机「投屏」热点已开启且名称、密码与设置完全一致。</string>
 </resources>

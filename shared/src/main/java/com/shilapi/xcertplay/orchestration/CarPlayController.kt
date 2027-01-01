@@ -1549,6 +1549,11 @@ class CarPlayController(
                             .apply { isDaemon = true; start() }
                     }
                 },
+                timeoutMillis = if (com.shilapi.xcertplay.SharedEdition.ZEEKR) {
+                    WirelessStartupPolicy.ZEEKR_FIRST_TCP_MILLIS
+                } else {
+                    WirelessStartupPolicy.FIRST_TCP_MILLIS
+                },
                 log = { debugLog("wireless startup generation=$generation listener=${listenerIdentity.id} $it") },
             )
             firstTcpWatchdog = watchdog
@@ -1686,7 +1691,9 @@ class CarPlayController(
                         listener = wirelessSessionListener(generation, watchdog),
                         listenerIdentity = watchdog.listener,
                         media = media,
-                        additionalBindAddresses = hotspotInfo.hostAddresses.filter { it != hostAddress },
+                        additionalBindAddresses = (hotspotInfo.hostAddresses + candidates)
+                            .distinct()
+                            .filter { it != hostAddress },
                     )
                 ) {
                     CarPlayVpnService.AttachResult.Started -> Unit
@@ -1873,6 +1880,7 @@ class CarPlayController(
                 onStartSessionSent = {
                     wirelessAirPlayHandshake.noteStartSession(generation)
                     watchdog.startSessionSent(it.sentAtNanos)
+                    scheduleWirelessMdnsReannounce(generation, watchdog)
                 },
                 onIncoming = ::onRouteFrame,
                 onProgress = { message ->
@@ -3329,6 +3337,25 @@ class CarPlayController(
         }
     }
 
+    private fun scheduleWirelessMdnsReannounce(generation: Int, watchdog: FirstTcpWatchdog) {
+        for (delayMs in WIRELESS_MDNS_REANNOUNCE_DELAYS_MS) {
+            runCatching {
+                startupTimer.schedule({
+                    if (closed || watchdog.terminated || activeSession != null || isStaleWirelessRun(generation)) {
+                        return@schedule
+                    }
+                    val active = synchronized(wirelessResourceLock) {
+                        if (isStaleWirelessRun(generation)) null else bonjour
+                    } ?: return@schedule
+                    val nudged = active.reannounce()
+                    if (nudged > 0) {
+                        debugLog("wireless mDNS re-announced at +${delayMs}ms registries=$nudged")
+                    }
+                }, delayMs, TimeUnit.MILLISECONDS)
+            }
+        }
+    }
+
     private fun closeWirelessStack(service: CarPlayVpnService? = vpnService, generation: Int? = null) =
         synchronized(wirelessResourceLock) {
             if (generation != null && generation != wirelessGeneration.get()) return@synchronized
@@ -3349,7 +3376,7 @@ class CarPlayController(
 
             val activeBonjour = bonjour
             bonjour = null
-            if (activeBonjour != null) closeBestEffort("Bonjour") { activeBonjour.close() }
+            if (activeBonjour != null) closeBestEffort("Bonjour") { activeBonjour.closeAsync() }
 
             // Detach the AirPlay wireless listener BEFORE tearing down the hotspot so the
             // iPhone sees a clean close instead of a vanished interface.
@@ -3830,6 +3857,7 @@ class CarPlayController(
         private const val BLUETOOTH_ON_WAIT_MILLIS = 5_000L
         private const val DEVICE_PUBLIC_KEY_TIMEOUT_MILLIS = 10_000L
         private const val PAIR_TIMEOUT_MILLIS = 5 * 60_000L
+        private val WIRELESS_MDNS_REANNOUNCE_DELAYS_MS = longArrayOf(3_000L, 7_000L, 12_000L)
         private const val VPN_CONNECT_TIMEOUT_MILLIS = 10_000L
         private const val WIRELESS_PREFS = "diplay_wireless"
         private const val HOTSPOT_FAMILY_PREFERENCE_KEY = "hotspot_address_family"

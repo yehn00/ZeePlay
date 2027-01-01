@@ -188,7 +188,10 @@ open class CarPlayHostActivity : ComponentActivity() {
     private var pendingDoubleSiri: PendingAssignedSiriDoublePress? = null
     private var delayedDoubleSiri: PendingAssignedSiriDoublePress? = null
     private val legacySiriPresses = mutableSetOf<Triple<Int, Int, Int>>()
-    private val startupRetryBudget = WirelessStartupRetryBudget()
+    private val startupRetryBudget = WirelessStartupRetryBudget(
+        maxDelayMillis = if (BuildConfig.IS_ZEEKR) 4_000L else 30_000L,
+    )
+    private var waitingForHotspotJoinHint: Runnable? = null
     private var startupRetryStopped = false
     private var startupRetryButton: View? = null
     private var startupFailureGeneration = -1
@@ -2193,6 +2196,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         videoPlayerSettling = false
         videoPlayerHeldSize = false
         mainHandler.removeCallbacks(expireOldLogLines)
+        cancelWaitingForHotspotJoinHint()
         mainHandler.removeCallbacks(pollConfiguration)
         videoSurfaceOwner.clear()
         currentSurfaceTexture = null
@@ -5861,6 +5865,7 @@ open class CarPlayHostActivity : ComponentActivity() {
                         installIphoneCornerMask(session, pending.second.first, pending.second.second)
                     } else clearIphoneCornerMask()
                     CarPlayBackgroundSession.active = true
+                    cancelWaitingForHotspotJoinHint()
                     LastConnectionProblem.clear(this@CarPlayHostActivity)
                     showConnectionHelp(null)
                     callPopupSessionReady = true
@@ -5977,8 +5982,10 @@ open class CarPlayHostActivity : ComponentActivity() {
         if (status is CarPlayStatus.RunningControl || status is CarPlayStatus.RunningWireless) {
             controlRunningCount++
             lossSinceControlRunning = false
+            if (status is CarPlayStatus.RunningWireless) scheduleWaitingForHotspotJoinHint(controllerGeneration)
         } else if (status is CarPlayStatus.Failed || status is CarPlayStatus.ControlEnded) {
             lossSinceControlRunning = true
+            cancelWaitingForHotspotJoinHint()
         }
         if (status is CarPlayStatus.Failed || status is CarPlayStatus.ControlEnded) {
             callPopupSessionReady = false
@@ -6764,6 +6771,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         sessionDisplay = null
         clearIphoneCornerMask()
         discardLastPicture()
+        cancelWaitingForHotspotJoinHint()
         val diagnosticLog = sessionLog
         executeTeardownSafely("carplay-restart-fallback") {
             val started = System.nanoTime()
@@ -7126,6 +7134,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         sink = null
         sessionDisplay = null
         discardLastPicture()
+        cancelWaitingForHotspotJoinHint()
         Log.i(TAG, "shutdown reason=$reason terminateProcess=$terminateProcess")
         executeTeardownSafely("carplay-teardown-fallback") {
             closeRetiringController(oldController)
@@ -7658,6 +7667,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         scrollLogsToBottom()
 
         mainHandler.removeCallbacks(expireOldLogLines)
+        cancelWaitingForHotspotJoinHint()
         logLines.firstOrNull()?.let { oldest ->
             val delay = (oldest.timestampMillis + LOG_RETENTION_MILLIS - nowMillis + 1L)
                 .coerceAtLeast(1L)
@@ -7803,7 +7813,29 @@ open class CarPlayHostActivity : ComponentActivity() {
         }
     }
 
+    private fun scheduleWaitingForHotspotJoinHint(controllerGeneration: Int) {
+        cancelWaitingForHotspotJoinHint()
+        if (!wirelessEnabled || wirelessHotspotMode == WirelessHotspotMode.WIFI_P2P) return
+        val ssid = hotspotStatus.ssid?.takeIf { it.isNotBlank() }
+            ?: AirPlayPersistence.loadManualHotspotSsid(this).takeIf { it.isNotBlank() }
+            ?: return
+        val task = Runnable {
+            waitingForHotspotJoinHint = null
+            if (isDestroyed || shuttingDown.get() || menuOpen || activeAirPlaySession != null ||
+                controllerGeneration != restartGeneration) return@Runnable
+            connectionInstructionsView?.text = getString(R.string.waiting_iphone_join_hotspot_hint, ssid)
+        }
+        waitingForHotspotJoinHint = task
+        mainHandler.postDelayed(task, WAITING_HOTSPOT_JOIN_HINT_DELAY_MILLIS)
+    }
+
+    private fun cancelWaitingForHotspotJoinHint() {
+        waitingForHotspotJoinHint?.let(mainHandler::removeCallbacks)
+        waitingForHotspotJoinHint = null
+    }
+
     private companion object {
+        private const val WAITING_HOTSPOT_JOIN_HINT_DELAY_MILLIS = 8_000L
         const val CLUSTER_SMALL_WINDOW_ON = 1
         const val CLUSTER_SMALL_WINDOW_AUTO = 2
         const val SIDE_PANEL_REFRESH_MILLIS = 5_000L

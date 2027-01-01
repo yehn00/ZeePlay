@@ -216,4 +216,36 @@ class CarPlayBonjourDualStackTest {
             verify(lock).release()
         }
     }
+
+    @Test fun reannounceRefreshesRegisteredServicesAndCloseAsyncReleasesLockImmediately() {
+        setup()
+        val v4 = mock(JmDNS::class.java)
+        val v6 = mock(JmDNS::class.java)
+        val closeEntered = java.util.concurrent.CountDownLatch(2)
+        val allowClose = java.util.concurrent.CountDownLatch(1)
+        doAnswer {
+            closeEntered.countDown()
+            allowClose.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            null
+        }.`when`(v4).close()
+        doAnswer {
+            closeEntered.countDown()
+            allowClose.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            null
+        }.`when`(v6).close()
+        mockStatic(JmDNS::class.java).use { factory ->
+            factory.`when`<JmDNS> { JmDNS.create(ipv6, "carplay-020000000002") }.thenReturn(v6)
+            factory.`when`<JmDNS> { JmDNS.create(ipv4, "carplay-020000000002") }.thenReturn(v4)
+            val bonjour = CarPlayBonjour(context, config, identity, ipv6.hostAddress, true,
+                additionalAddresses = listOf(ipv4))
+            bonjour.start()
+            assertEquals(2, bonjour.reannounce())
+            // closeAsync must return immediately without blocking on slow JmDNS.close().
+            bonjour.closeAsync()
+            verify(lock).release()
+            assertEquals(0, bonjour.reannounce())
+            allowClose.countDown()
+            assertTrue(closeEntered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        }
+    }
 }

@@ -29,4 +29,10 @@ class WirelessStartupRetryBudgetTest {
         assertTrue(budget.resetIfStable(two, 130_000))
         assertEquals(0, budget.retries)
     }
+
+    @Test fun zeekrCapsBackoffAtFourSeconds() {
+        val budget = WirelessStartupRetryBudget(maxDelayMillis = 4_000L)
+        assertEquals(listOf(2_000L, 4_000L, 4_000L, 4_000L, 4_000L), List(5) { budget.nextDelayMillis() })
+        assertNull(budget.nextDelayMillis())
+    }
 }

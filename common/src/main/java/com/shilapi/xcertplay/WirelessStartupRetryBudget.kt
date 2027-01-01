@@ -2,7 +2,9 @@ package com.shilapi.xcertplay
 
 import com.shilapi.xcertplay.network.WirelessStartupPolicy
 
-internal class WirelessStartupRetryBudget {
+internal class WirelessStartupRetryBudget(
+    private val maxDelayMillis: Long = 30_000L,
+) {
     var retries = 0
         private set
     private var frameSession: Any? = null
@@ -10,7 +12,7 @@ internal class WirelessStartupRetryBudget {
 
     fun nextDelayMillis(): Long? {
         if (retries >= WirelessStartupPolicy.MAX_STARTUP_RETRIES) return null
-        return (2_000L * (1L shl retries++)).coerceAtMost(30_000L)
+        return (2_000L * (1L shl retries++)).coerceAtMost(maxDelayMillis)
     }
 
     fun firstFrame(session: Any, nowMillis: Long): Boolean {

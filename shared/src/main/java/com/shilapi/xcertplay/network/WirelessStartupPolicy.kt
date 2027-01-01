@@ -8,6 +8,8 @@ object WirelessStartupPolicy {
     const val INTERFACE_POLL_MILLIS = 250L
     const val STABLE_SAMPLES = 3
     const val FIRST_TCP_MILLIS = 30_000L
+    /** Zeekr manual hotspot with dual-stack + mDNS reannounce settles well within 20 s. */
+    const val ZEEKR_FIRST_TCP_MILLIS = 20_000L
     /**
      * After the phone's session SETUP (deviceID), a good connection renders a frame within
      * 0.2–0.5s. Five seconds is about ten times that headroom, so a handshake that never

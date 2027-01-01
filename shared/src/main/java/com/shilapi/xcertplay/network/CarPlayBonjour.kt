@@ -30,6 +30,7 @@ import javax.jmdns.JmDNS
 import javax.jmdns.ServiceEvent
 import javax.jmdns.ServiceInfo
 import javax.jmdns.ServiceListener
+import javax.jmdns.impl.JmDNSImpl
 
 data class CarPlayBonjourEndpoint(
     val serviceName: String,
@@ -291,10 +292,12 @@ class CarPlayBonjour(
                         val dns = JmDNS.create(mdnsAddress, hostName)
                         interfaceMdns.add(dns)
                         dns.addServiceListener("$CARPLAY_CONTROL_SERVICE_TYPE.local.", interfaceListener)
-                        dns.registerService(ServiceInfo.create(
+                        val serviceInfo = ServiceInfo.create(
                             "$AIRPLAY_SERVICE_TYPE.local.", config.deviceName, config.port,
                             0, 0, CarPlayBonjourProtocol.airPlayTxtRecords(config, identity),
-                        ))
+                        )
+                        dns.registerService(serviceInfo)
+                        registeredAirPlayServices.add(serviceInfo)
                     }
                     publishedFamilies = advertisedAddresses.joinToString(",") {
                         if (it is Inet4Address) "IPv4" else "IPv6"
@@ -327,6 +330,7 @@ class CarPlayBonjour(
                 worker = null
                 interfaceMdns.forEach { dns -> runCatching { dns.close() } }
                 interfaceMdns.clear()
+                registeredAirPlayServices.clear()
                 publishedFamilies = "none"
                 if (multicastLock.isHeld) multicastLock.release()
                 throw error
@@ -334,11 +338,63 @@ class CarPlayBonjour(
         }
     }
 
+    private val registeredAirPlayServices = mutableListOf<ServiceInfo>()
+
+    /**
+     * Re-announces the registered AirPlay service and triggers an active _carplay-ctrl browse
+     * without unregistering (zero goodbye packets). Helps iPhones that joined the hotspot after
+     * JmDNS finished its initial 0/1/2 s announcement burst discover the receiver immediately.
+     */
+    fun reannounce(): Int {
+        val snapshotDns: List<JmDNS>
+        val snapshotServices: List<ServiceInfo>
+        synchronized(lifecycleLock) {
+            if (closed || !started || !useInterfaceMdns) return 0
+            snapshotDns = interfaceMdns.toList()
+            snapshotServices = registeredAirPlayServices.toList()
+        }
+        val txt = CarPlayBonjourProtocol.airPlayTxtRecords(config, identity)
+        var nudged = 0
+        for (info in snapshotServices) {
+            if (runCatching { info.setText(txt) }.isSuccess) nudged++
+        }
+        for (dns in snapshotDns) {
+            runCatching {
+                (dns as? JmDNSImpl)?.startServiceResolver("$CARPLAY_CONTROL_SERVICE_TYPE.local.")
+            }
+        }
+        return nudged
+    }
+
+    /**
+     * Non-blocking close for reconnect teardown: detaches state and releases the multicast lock
+     * immediately, then lets JmDNS finish its ~2 s goodbye sequence on a daemon thread so the
+     * next wireless attempt starts without a 2 s stall.
+     */
+    fun closeAsync() {
+        val (dnsToClose, workerToJoin) = detachForClose() ?: return
+        workerToJoin?.let(::joinWorker)
+        if (dnsToClose.isNotEmpty()) {
+            Thread({
+                dnsToClose.forEach { dns -> runCatching { dns.close() } }
+            }, "carplay-bonjour-close").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
     override fun close() {
+        val (dnsToClose, workerToJoin) = detachForClose() ?: return
+        dnsToClose.forEach { dns -> runCatching { dns.close() } }
+        workerToJoin?.let(::joinWorker)
+    }
+
+    private fun detachForClose(): Pair<List<JmDNS>, Thread?>? {
         val workerToJoin: Thread?
         val dnsToClose: List<JmDNS>
         synchronized(lifecycleLock) {
-            if (closed) return
+            if (closed) return null
             closed = true
             if (registrationRequested) {
                 registrationRequested = false
@@ -355,14 +411,14 @@ class CarPlayBonjour(
             discoveryEvents.clear()
             dnsToClose = interfaceMdns.toList()
             interfaceMdns.clear()
+            registeredAirPlayServices.clear()
             publishedFamilies = "none"
             workerToJoin = worker
             worker = null
             workerToJoin?.interrupt()
             if (multicastLock.isHeld) multicastLock.release()
         }
-        dnsToClose.forEach { dns -> runCatching { dns.close() } }
-        workerToJoin?.let(::joinWorker)
+        return dnsToClose to workerToJoin
     }
 
     @Suppress("DEPRECATION")

@@ -10,6 +10,7 @@ import com.shilapi.xcertplay.orchestration.ManualHotspotSecurity
 import com.shilapi.xcertplay.transport.Iap2WirelessSecurity
 import java.io.InterruptedIOException
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.NetworkInterface
 import java.util.Collections
 import java.util.Locale
@@ -81,9 +82,12 @@ class ZCarPlayManualHotspot(
                 }
                 acquireMulticastLock()
                 val bssid = selected.mac
+                val allAddresses = listOfNotNull(selected.address, selected.ipv6LinkLocal)
                 log(
                     "manual hotspot attached iface=${selected.name} " +
-                        "host=${selected.address.hostAddress} bssid=${bssid ?: "unavailable"} " +
+                        "host=${selected.address.hostAddress} " +
+                        "ipv6=${selected.ipv6LinkLocal?.hostAddress ?: "none"} " +
+                        "bssid=${bssid ?: "unavailable"} " +
                         "channel=$channel frequency=${frequency?.let { "${it}MHz" } ?: "unknown"} " +
                         "score=${selected.score}",
                 )
@@ -98,7 +102,7 @@ class ZCarPlayManualHotspot(
                     hostAddress = selected.address,
                     bandLabel = bandLabel(frequency, band),
                     backend = WirelessHotspotBackend.MANUAL_HOTSPOT,
-                    hostAddresses = listOf(selected.address),
+                    hostAddresses = allAddresses,
                     accessPointBssid = bssid?.let(::parseAddress),
                 )
             }
@@ -151,14 +155,17 @@ class ZCarPlayManualHotspot(
                 .filter { it.isUp && !it.isLoopback }
                 .filter { it.name != defaultInterface && !excluded(it.name) }
                 .mapNotNull { network ->
-                    val address = network.inetAddresses
-                        .toList()
+                    val addresses = network.inetAddresses.toList()
+                    val address = addresses
                         .filterIsInstance<Inet4Address>()
                         .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
                         ?: return@mapNotNull null
+                    val ipv6LinkLocal = addresses
+                        .filterIsInstance<Inet6Address>()
+                        .firstOrNull { it.isLinkLocalAddress && !it.isLoopbackAddress && it.scopeId != 0 }
                     var score = score(network.name, address)
                     if (preferredInterface != null && preferredInterface == network.name) score += 1000
-                    Selected(network.name, address, hardwareAddress(network), score)
+                    Selected(network.name, address, ipv6LinkLocal, hardwareAddress(network), score)
                 }
                 .maxByOrNull { it.score }
         }.getOrElse {
@@ -191,6 +198,7 @@ class ZCarPlayManualHotspot(
     private data class Selected(
         val name: String,
         val address: Inet4Address,
+        val ipv6LinkLocal: Inet6Address?,
         val mac: String?,
         val score: Int,
     )
