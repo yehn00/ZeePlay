@@ -859,13 +859,26 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         val destinationTitle = if (page == "home") getString(R.string.car_home) else getString(R.string.back)
         val destinationIcon = if (page == "home") R.drawable.ic_dp_car else R.drawable.ic_dp_back
         val destinationAction = {
-            if (page == "home") startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME))
+            if (page == "home") openCarHome()
             else navigateBack()
         }
         if (compactIconOnly) addView(iconButton(destinationIcon, destinationTitle, destinationAction),
             LinearLayout.LayoutParams(dp(44), dp(44)))
         else addView(headerButton(destinationTitle, destinationIcon, compact, destinationAction),
             LinearLayout.LayoutParams(-2, if (compact) dp(44) else dp(52)))
+    }
+
+    private fun openCarHome() {
+        try {
+            startActivity(
+                Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_HOME)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        } catch (error: Throwable) {
+            Log.w("xcertplay-ui", "openCarHome failed; falling back to moveTaskToBack", error)
+            runCatching { moveTaskToBack(true) }
+        }
     }
 
     private fun navigateBack() {

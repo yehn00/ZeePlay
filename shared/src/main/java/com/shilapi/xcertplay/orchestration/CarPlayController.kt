@@ -906,7 +906,12 @@ class CarPlayController(
         closeSetupStep("BYD Bluetooth") { BydBluetoothSuspend.resume(appContext, this) { debugLog(it) } }
         closeSetupStep("car music link") { CarMusicLinkDrop.stop(appContext, this) { connectionDiagnostic(it) } }
         closeSetupStep("startup timer") { startupTimer.shutdownNow() }
-        closeSetupStep("manual hotspot") { (hotspot as? ZCarPlayManualHotspot)?.close() }
+        closeSetupStep("manual hotspot") {
+            when (val active = hotspot) {
+                is ZCarPlayManualHotspot -> active.close()
+                is com.shilapi.xcertplay.network.ManualHotspotManager -> active.close()
+            }
+        }
         val teardownStarted = System.nanoTime()
         connectionDiagnostic("teardown begin transport=${config.transport}")
         closeSetupStep("video gate") { videoGate?.close() }
@@ -3346,6 +3351,10 @@ class CarPlayController(
             bonjour = null
             if (activeBonjour != null) closeBestEffort("Bonjour") { activeBonjour.close() }
 
+            // Detach the AirPlay wireless listener BEFORE tearing down the hotspot so the
+            // iPhone sees a clean close instead of a vanished interface.
+            if (service != null && owner != null) closeBestEffort("AirPlay service") { service.detachWireless(owner) }
+
             val activeHotspot = hotspot
             hotspot = null
             if (activeHotspot != null) closeBestEffort("wireless hotspot") { activeHotspot.close() }
@@ -3358,8 +3367,6 @@ class CarPlayController(
             wirelessTunnelReady.set(false)
             wirelessActiveReported.set(false)
             wirelessHandoffFellBack.set(false)
-
-            if (service != null && owner != null) closeBestEffort("AirPlay service") { service.detachWireless(owner) }
         }
 
     private fun isBluetoothDeviceConnected(device: BluetoothDevice): Boolean = try {
@@ -3374,8 +3381,21 @@ class CarPlayController(
 
     private fun connectedBluetoothDevices(adapter: BluetoothAdapter): Set<BluetoothDevice> =
         buildSet {
-            addAll(connectedBluetoothDevices(adapter, BluetoothProfile.HEADSET, BluetoothHeadset::class.java))
-            addAll(connectedBluetoothDevices(adapter, BluetoothProfile.A2DP, BluetoothA2dp::class.java))
+            // Check connection state before requesting a proxy so idle source profiles (common on
+            // Android head units) don't pay binder IPC / proxy timeout overhead.
+            for ((profile, cls) in listOf(
+                BluetoothProfile.HEADSET to BluetoothHeadset::class.java,
+                BluetoothProfile.A2DP to BluetoothA2dp::class.java,
+            )) {
+                val active = try {
+                    val state = adapter.getProfileConnectionState(profile)
+                    state == BluetoothProfile.STATE_CONNECTED || state == BluetoothProfile.STATE_CONNECTING
+                } catch (error: SecurityException) {
+                    Log.w(IphoneCarPlayConfiguration.TAG, "Could not read Bluetooth profile $profile state", error)
+                    false
+                }
+                if (active) addAll(connectedBluetoothDevices(adapter, profile, cls))
+            }
             // A head unit is the sink side of a phone's audio and calls, so the iPhone shows up under
             // these hidden profiles. Asked only when connected: an absent profile service never
             // answers the proxy request and would cost its full timeout.
@@ -3586,6 +3606,7 @@ class CarPlayController(
             // The service may have already been unbound.
         }
         vpnService = null
+        vpnLatch.countDown()
     }
 
     private fun closeReceivers() {

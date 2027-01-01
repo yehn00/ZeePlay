@@ -830,22 +830,21 @@ open class CarPlayHostActivity : ComponentActivity() {
     private val sidePanelAreaRetry = object : Runnable {
         override fun run() {
             if (sidePanelShown != sidePanelAreaForShow || sidePanelAreaAttempts >= SIDE_PANEL_AREA_RETRIES) return@run
-            val attempt = ++sidePanelAreaAttempts
-            sendSidePanelArea(sidePanelAreaForShow) { sent ->
+            sidePanelAreaAttempts++
+            if (sendSidePanelArea(sidePanelAreaForShow)) {
                 videoView?.let { updateVideoLayout(it.width, it.height) }
-                if (sent) return@sendSidePanelArea
-                if (sidePanelShown != sidePanelAreaForShow || sidePanelAreaAttempts != attempt) return@sendSidePanelArea
-                if (attempt >= SIDE_PANEL_AREA_RETRIES) {
-                    appendLog("Side panel ${if (sidePanelAreaForShow) "shown" else "hidden"}: view area still refused " +
-                        "after $SIDE_PANEL_AREA_RETRIES retries${if (sidePanelAreaForShow) "; panel closed" else ""}")
-                    if (sidePanelAreaForShow) {
-                        resetSidePanel()
-                        videoView?.let { updateVideoLayout(it.width, it.height) }
-                    }
-                    return@sendSidePanelArea
-                }
-                mainHandler.postDelayed(this, sidePanelRetryDelay(attempt))
+                return@run
             }
+            if (sidePanelAreaAttempts >= SIDE_PANEL_AREA_RETRIES) {
+                appendLog("Side panel ${if (sidePanelAreaForShow) "shown" else "hidden"}: view area still refused " +
+                    "after $SIDE_PANEL_AREA_RETRIES retries${if (sidePanelAreaForShow) "; panel closed" else ""}")
+                if (sidePanelAreaForShow) {
+                    resetSidePanel()
+                    videoView?.let { updateVideoLayout(it.width, it.height) }
+                }
+                return@run
+            }
+            mainHandler.postDelayed(this, sidePanelRetryDelay(sidePanelAreaAttempts))
         }
     }
     private val sidePanelTick = object : Runnable {
@@ -2210,6 +2209,10 @@ open class CarPlayHostActivity : ComponentActivity() {
         sessionLogMirror = null
         sessionLog?.close()
         sessionLog = null
+        if (!CarPlayBackgroundSession.isOwner(this)) {
+            airPlayCommandExecutor.shutdown()
+            teardownExecutor.shutdown()
+        }
         super.onDestroy()
     }
 
@@ -2975,38 +2978,17 @@ open class CarPlayHostActivity : ComponentActivity() {
         mainHandler.post(sidePanelBlurEnd)
     }
 
-    /**
-     * Asks the session for the side panel's view area. [onResult] receives whether the command actually reached the
-     * iPhone (posted on the main thread); queueing alone does not count as sent. Returns false when it could not be
-     * queued at all, in which case [onResult] is still called with false.
-     */
-    private fun sendSidePanelArea(show: Boolean, onResult: (Boolean) -> Unit): Boolean {
-        fun refuse(): Boolean {
-            mainHandler.post { onResult(false) }
-            return false
-        }
-        val areas = sessionDisplay?.viewAreas ?: return refuse()
-        val view = videoView ?: return refuse()
+    private fun sendSidePanelArea(show: Boolean): Boolean {
+        val areas = sessionDisplay?.viewAreas ?: return false
+        val view = videoView ?: return false
         val split = isMultiWindowActive()
         val portrait = if (split) screenPortrait() else view.height > view.width
-        val target = if (show) {
-            areas.sidePanel(portrait, SidePanelSettings.sixths(this))
-        } else {
-            areas.indexFor(view.width, view.height, split, portrait)
-        } ?: return refuse()
-        val controller = controller ?: return refuse()
-        val queued = controller.showViewArea(target) { sent ->
-            mainHandler.post {
-                appendLog("Side panel ${if (show) "shown" else "hidden"}: view area $target sent=$sent")
-                if (sent) areas.use(target)
-                onResult(sent)
-            }
-        }
-        if (!queued) {
-            mainHandler.post { appendLog("Side panel ${if (show) "shown" else "hidden"}: view area $target sent=false") }
-            return refuse()
-        }
-        return true
+        val target = if (show) areas.sidePanel(portrait, SidePanelSettings.sixths(this))
+            else areas.indexFor(view.width, view.height, split, portrait)
+        val sent = target != null && controller?.showViewArea(target) == true
+        appendLog("Side panel ${if (show) "shown" else "hidden"}: view area $target sent=$sent")
+        if (sent) areas.use(target)
+        return sent
     }
 
     private fun sidePanelRetryDelay(attempt: Int): Long = 800L * attempt
@@ -3014,9 +2996,30 @@ open class CarPlayHostActivity : ComponentActivity() {
     private fun showSidePanel(show: Boolean) {
         if (sessionDisplay?.viewAreas == null) return
         val view = videoView ?: return
+        val sent = sendSidePanelArea(show)
         sidePanelAreaForShow = show
         sidePanelAreaAttempts = 0
         mainHandler.removeCallbacks(sidePanelAreaRetry)
+        if (!sent) {
+            if (show) {
+                sidePanelShown = true
+                sidePanel?.visibility = View.VISIBLE
+                mainHandler.removeCallbacks(sidePanelTick)
+                startSidePanelTyres()
+                sidePanelTick.run()
+                showSidePanelGripHint()
+                mainHandler.postDelayed(sidePanelAreaRetry, sidePanelRetryDelay(1))
+                updateVideoLayout(view.width, view.height)
+            } else {
+                sidePanelShown = false
+                sidePanel?.visibility = View.GONE
+                mainHandler.removeCallbacks(sidePanelTick)
+                com.shilapi.xcertplay.hud.BydTyreStatus.stop()
+                mainHandler.postDelayed(sidePanelAreaRetry, sidePanelRetryDelay(1))
+                updateVideoLayout(view.width, view.height)
+            }
+            return
+        }
         sidePanelShown = show
         sidePanel?.visibility = if (show) View.VISIBLE else View.GONE
         mainHandler.removeCallbacks(sidePanelTick)
@@ -3024,12 +3027,6 @@ open class CarPlayHostActivity : ComponentActivity() {
         if (show) sidePanelTick.run()
         if (show) showSidePanelGripHint()
         updateVideoLayout(view.width, view.height)
-        sendSidePanelArea(show) { sent ->
-            if (sent || sidePanelShown != show || sidePanelAreaForShow != show) return@sendSidePanelArea
-            // Show the panel at once, but retry a refused move; after its retries a show closes again rather than
-            // covering CarPlay, which kept the whole screen.
-            mainHandler.postDelayed(sidePanelAreaRetry, sidePanelRetryDelay(1))
-        }
     }
 
     private fun resetSidePanel() {
@@ -6138,16 +6135,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         val controllerGeneration = restartGeneration
         // Settings → Connection can change the target while this screen stays open (#696).
         mfiTarget = AirPlayPersistence.loadMfiTarget(this)
-        val authFailure = runCatching { DiPlayBootstrap.ensure(this, mfiTarget) }.exceptionOrNull()
-        if (authFailure != null) {
-            Log.e("DiPlaySetup", "CarPlay authentication could not be loaded", authFailure)
-            val message = "${getString(R.string.setup_error_auth)} " +
-                "(${authFailure.javaClass.simpleName}: ${authFailure.message?.take(120) ?: "unknown"})"
-            appendLog(message)
-            setConnectionStage(message)
-            startupRetryButton?.visibility = View.VISIBLE
-            return
-        }
+        runCatching { DiPlayBootstrap.ensure(this, mfiTarget) }
         if (batteryToIphoneEnabled() || parkedVideoEnabled() || carPlayUltraEnabled()) vehicleData?.warmUp()
         if (carPlayUltraEnabled()) ultraClimateSource
         syncZeekrAudioPrefs()
@@ -6308,7 +6296,7 @@ open class CarPlayHostActivity : ComponentActivity() {
             appendLog("THEME_DIAGNOSTIC request source=${source.label} applied=${if (night) "dark" else "light"} sessionActive=false")
             return
         }
-        airPlayCommandExecutor.execute {
+        executeAirPlayCommandSafely {
             try {
                 val sent = session.setNightMode(night)
                 // A successful write does not prove the iPhone changed its appearance.
@@ -6777,7 +6765,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         clearIphoneCornerMask()
         discardLastPicture()
         val diagnosticLog = sessionLog
-        teardownExecutor.execute {
+        executeTeardownSafely("carplay-restart-fallback") {
             val started = System.nanoTime()
             closeRetiringController(oldController)
             val completed = oldController?.awaitClosed(
@@ -7139,7 +7127,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         sessionDisplay = null
         discardLastPicture()
         Log.i(TAG, "shutdown reason=$reason terminateProcess=$terminateProcess")
-        teardownExecutor.execute {
+        executeTeardownSafely("carplay-teardown-fallback") {
             closeRetiringController(oldController)
             val clean = oldController?.awaitClosed(CONTROLLER_CLOSE_TIMEOUT_MILLIS) ?: true
             oldSink?.let(::closeRetiringSink)
@@ -7152,6 +7140,27 @@ open class CarPlayHostActivity : ComponentActivity() {
             teardownExecutor.shutdown()
             mainHandler.post { completion() }
             if (terminateProcess) Process.killProcess(Process.myPid())
+        }
+    }
+
+    private fun executeAirPlayCommandSafely(task: () -> Unit) {
+        if (airPlayCommandExecutor.isShutdown) return
+        try {
+            airPlayCommandExecutor.execute(task)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            Log.d(TAG, "AirPlay command dropped after executor shutdown")
+        }
+    }
+
+    private fun executeTeardownSafely(fallbackThreadName: String, task: () -> Unit) {
+        try {
+            teardownExecutor.execute(task)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            Log.w(TAG, "teardownExecutor already shut down; running $fallbackThreadName on fallback thread")
+            Thread(task, fallbackThreadName).apply {
+                isDaemon = true
+                start()
+            }
         }
     }
 
@@ -7573,7 +7582,6 @@ open class CarPlayHostActivity : ComponentActivity() {
 
     // The keywords are English; matching the English text keeps the result the same in every UI language.
     private fun friendlyStage(message: String, englishMessage: String = message): String = when {
-        message.startsWith(getString(R.string.setup_error_auth)) -> message
         message == getString(R.string.vpn_authorization_unavailable) ||
             LocalAdb.Access.entries.any { message == getString(VpnPreConsent.stage(it)) } -> message
         // It says where to look itself; its word "permissions" would turn it into the generic permission line.

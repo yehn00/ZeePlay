@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import com.shilapi.xcertplay.compat.AudioFocusRequestCompat
 
@@ -30,6 +31,8 @@ internal class NavigationPromptFocus(
     private val report: (String) -> Unit = {},
     private val releaseDelayMillis: Long = RELEASE_DELAY_MILLIS,
     private val timeoutMillis: Long = TIMEOUT_MILLIS,
+    private val retryCooldownMillis: Long = RETRY_COOLDOWN_MILLIS,
+    private val uptimeMillis: () -> Long = { SystemClock.uptimeMillis() },
 ) {
     private val manager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val handler by lazy { Handler(Looper.getMainLooper()) }
@@ -38,13 +41,17 @@ internal class NavigationPromptFocus(
     }
     private var request: AudioFocusRequestCompat? = null
     private var pendingRelease: Runnable? = null
+    private var lastFailureUptimeMs: Long? = null
     private var closed = false
 
     @Synchronized
     fun onDuck() {
         if (closed || !promptFocusEnabled) return
         val manager = manager ?: return
-        if (request == null && !requestFocus(manager)) return
+        if (request == null) {
+            if (isRetryCooledDown()) return
+            if (!requestFocus(manager)) return
+        }
         // Each duck restarts the timeout, and a duck right after an unduck keeps the same request.
         scheduleRelease("timeout", timeoutMillis)
     }
@@ -52,6 +59,7 @@ internal class NavigationPromptFocus(
     /** The prompt's last audio is still in DiPlay's buffers when the iPhone sends unduckAudio. */
     @Synchronized
     fun onUnduck() {
+        lastFailureUptimeMs = null
         if (closed || request == null) return
         scheduleRelease("unduck", releaseDelayMillis)
     }
@@ -60,7 +68,18 @@ internal class NavigationPromptFocus(
     fun close() {
         if (closed) return
         closed = true
+        lastFailureUptimeMs = null
         release("closed")
+    }
+
+    private fun isRetryCooledDown(): Boolean {
+        val failedAt = lastFailureUptimeMs ?: return false
+        val elapsed = uptimeMillis() - failedAt
+        if (elapsed < 0L || elapsed >= retryCooldownMillis) {
+            lastFailureUptimeMs = null
+            return false
+        }
+        return true
     }
 
     private fun requestFocus(manager: AudioManager): Boolean {
@@ -70,7 +89,13 @@ internal class NavigationPromptFocus(
         )
         val result = runCatching { next.request(manager) }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
         val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        if (granted) request = next else runCatching { next.abandon(manager) }
+        if (granted) {
+            lastFailureUptimeMs = null
+            request = next
+        } else {
+            lastFailureUptimeMs = uptimeMillis()
+            runCatching { next.abandon(manager) }
+        }
         val line = "Audio: navigation prompt focus requested gain=${AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK} " +
             "usage=${routeAttributes.usage} contentType=${routeAttributes.contentType} granted=$result"
         Log.i(TAG, line)
@@ -112,5 +137,7 @@ internal class NavigationPromptFocus(
         const val RELEASE_DELAY_MILLIS = 1_000L
         /** Longest hold without unduckAudio; reported prompts lasted up to about 15 s. */
         const val TIMEOUT_MILLIS = 30_000L
+        /** Cooldown after a denied focus request so rapid retries do not flood AudioManager. */
+        const val RETRY_COOLDOWN_MILLIS = 500L
     }
 }

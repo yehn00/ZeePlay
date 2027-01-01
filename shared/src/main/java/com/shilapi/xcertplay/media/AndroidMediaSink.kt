@@ -289,8 +289,6 @@ class AndroidMediaSink(
     internal var detachGraceNanos = 500_000_000L
     private val mediaAudioTypes = mutableSetOf<AudioStreamId>()
     private val audioRenderers = ConcurrentHashMap<AudioStreamId, AudioRenderer>()
-    /** Set by [close]; audio callbacks still in flight from a stream's first packet are then no-ops. */
-    @Volatile private var audioClosed = false
     @Volatile private var navigationAttenuationDb = NavigationAudioGain.clamp(navigationAttenuationDb)
 
     /** Apply a saved Audio setting to existing navigation tracks without reconnecting CarPlay. */
@@ -579,19 +577,12 @@ class AndroidMediaSink(
     }
 
     override fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {
-        synchronized(this) {
-            if (audioClosed) return
-            val renderer = audioRenderer(id, format) ?: return
-            renderer.start()
-        }
+        audioRenderer(id, format).start()
         if (format.audioType == "media") updateMediaAudio(id, true)
     }
 
     override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
-        synchronized(this) {
-            if (audioClosed) return
-            audioRenderer(id, format)?.submit(rtp, sample)
-        }
+        audioRenderer(id, format).submit(rtp, sample)
     }
 
     override fun onAudioStopped(id: AudioStreamId) {
@@ -823,14 +814,9 @@ class AndroidMediaSink(
         // Audio workers close asynchronously; none may reacquire focus after their sink closes.
         audioFocusCoordinator.close()
         navigationPromptFocus.close()
-        // With audioClosed set under the same lock, an audio callback still in flight (a stream's first
-        // packet can deliver onStarted/onRtp after AudioStream.close()) creates no renderer from here on.
-        synchronized(this) {
-            audioClosed = true
-            audioRenderers.values.forEach(AudioRenderer::close)
-            audioRenderers.clear()
-            callEchoReferences.clear()
-        }
+        audioRenderers.values.forEach(AudioRenderer::close)
+        audioRenderers.clear()
+        callEchoReferences.clear()
         val hadMedia = synchronized(mediaAudioTypes) { mediaAudioTypes.isNotEmpty().also { mediaAudioTypes.clear() } }
         if (hadMedia) onMediaAudioChanged(false)
         closeMicrophones()
@@ -887,8 +873,7 @@ class AndroidMediaSink(
     ).also { if (startImmediately) it.start() }
 
     @Synchronized
-    private fun audioRenderer(id: AudioStreamId, format: AudioFormat): AudioRenderer? {
-        if (audioClosed) return null
+    private fun audioRenderer(id: AudioStreamId, format: AudioFormat): AudioRenderer {
         val existing = audioRenderers[id]
         if (existing?.format == format) return existing
         existing?.close()
@@ -968,7 +953,7 @@ internal class ParkingOutput(width: Int, height: Int) {
     init {
         try {
             reader = android.media.ImageReader.newInstance(
-                width.coerceAtLeast(1), height.coerceAtLeast(1), android.graphics.ImageFormat.PRIVATE, 3,
+                width.coerceAtLeast(1), height.coerceAtLeast(1), android.graphics.ImageFormat.PRIVATE, 6,
             )
             reader.setOnImageAvailableListener({ source ->
                 synchronized(consumerLock) {
@@ -1656,11 +1641,13 @@ private class VideoDecoder(
                         outcome = DetachOutcome.RELEASED
                         outputSurface = null
                         releaseDecoder()
+                        closeParkingIfUnused()
                     }
                 }
                 DetachOutcome.RELEASED -> {
                     outputSurface = null
                     releaseDecoder()
+                    closeParkingIfUnused()
                     Log.i(TAG, "video decoder detached from surface")
                 }
             }
@@ -1668,6 +1655,7 @@ private class VideoDecoder(
             outcome = DetachOutcome.RELEASED
             outputSurface = null
             releaseDecoder()
+            closeParkingIfUnused()
             throw error
         } finally {
             request.complete(outcome)
@@ -1679,6 +1667,7 @@ private class VideoDecoder(
         outputSurface = surface
         if (surface == null) {
             releaseDecoder()
+            closeParkingIfUnused()
             queue.discardCurrentChain()
             Log.i(TAG, "video decoder detached from surface")
             return
@@ -1687,6 +1676,7 @@ private class VideoDecoder(
         if (codec != null) {
             try {
                 codec.setOutputSurface(surface)
+                closeParkingIfUnused()
                 Log.i(TAG, "video decoder output surface updated")
                 return
             } catch (error: Exception) {
@@ -1694,9 +1684,18 @@ private class VideoDecoder(
             }
         }
         releaseDecoder()
+        closeParkingIfUnused()
         queue.discardCurrentChain()
         referenceChain.reset()
         lastConfig?.let(::configureDecoder)
+    }
+
+    private fun closeParkingIfUnused() {
+        val current = parking ?: return
+        if (outputSurface == null || outputSurface !== current.surface) {
+            parking = null
+            runCatching { current.close() }
+        }
     }
 
     private fun feed(nalus: ByteArray, receivedNs: Long, presentNs: Long = 0L) {

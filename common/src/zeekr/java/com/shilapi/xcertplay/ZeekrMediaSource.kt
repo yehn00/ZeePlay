@@ -823,8 +823,14 @@ internal class ZeekrMediaSource(
                 val caller = Binder.getCallingUid()
                 val identity = Binder.clearCallingIdentity()
                 try {
-                    context.packageManager.getPackagesForUid(caller).orEmpty().forEach {
-                        context.grantUriPermission(it, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    val targets = LinkedHashSet<String>().apply {
+                        addAll(context.packageManager.getPackagesForUid(caller).orEmpty())
+                        addAll(ARTWORK_CONSUMER_PACKAGES)
+                    }
+                    targets.forEach { pkg ->
+                        runCatching {
+                            context.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
                     }
                 } finally { Binder.restoreCallingIdentity(identity) }
             }
@@ -848,6 +854,14 @@ internal class ZeekrMediaSource(
 
     companion object {
         val DIRECT_COMPONENT = ComponentName("com.zeekr.mediacenter", "ecarx.xsf.mediacenter.ZeekrMediaCenterService")
+        val ARTWORK_CONSUMER_PACKAGES = listOf(
+            "com.zeekr.mediacenter",
+            "android",
+            "com.android.systemui",
+            "com.zeekr.carlauncher",
+            "com.zeekr.launcher",
+            "com.ecarx.mediacenter",
+        )
         val COMPONENT = ComponentName("com.zeekr.coreservice", "com.zeekr.coreservice.CoreService")
         private val thread by lazy { HandlerThread("diplay-zeekr-media").apply { start() } }
         private fun note(message: String) {

@@ -92,6 +92,30 @@ class NavigationPromptFocusTest {
         assertTrue(reports.last().endsWith("granted=1"))
     }
 
+    @Test fun deniedRequestBacksOffForCooldownUntilElapsedOrUnduck() {
+        var now = 1_000L
+        val focus = NavigationPromptFocus(
+            context = context,
+            promptFocusEnabled = true,
+            attributes = { navigationRouteAttributes(0) },
+            report = reports::add,
+            uptimeMillis = { now },
+        )
+        shadowOf(manager).setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        focus.onDuck()
+        assertEquals(1, reports.size)
+        // Within 500 ms cooldown, repeated duck calls do not flood AudioManager.
+        now = 1_200L
+        focus.onDuck()
+        assertEquals(1, reports.size)
+        // After cooldown elapses, retries resume.
+        now = 1_500L
+        shadowOf(manager).setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        focus.onDuck()
+        assertEquals(2, reports.size)
+        assertTrue(reports.last().endsWith("granted=1"))
+    }
+
     @Test fun closeReleasesAtOnceAndIgnoresLaterPrompts() {
         val focus = focus()
         focus.onDuck()

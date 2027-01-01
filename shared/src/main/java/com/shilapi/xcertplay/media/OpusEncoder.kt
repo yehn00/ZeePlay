@@ -11,28 +11,32 @@ import android.util.Log
 internal class OpusEncoder(bitrate: Int) : MicrophoneOpusEncoder {
     override val implementation: String = "mediacodec"
 
-    private val codec: MediaCodec? = try {
-        val format = MediaFormat.createAudioFormat(
-            MediaFormat.MIMETYPE_AUDIO_OPUS,
-            SAMPLE_RATE,
-            CHANNELS,
-        ).apply {
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_BYTES)
-        }
-        MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS).also {
-            it.configure(
+    private val codec: MediaCodec? = run {
+        var created: MediaCodec? = null
+        try {
+            val format = MediaFormat.createAudioFormat(
+                MediaFormat.MIMETYPE_AUDIO_OPUS,
+                SAMPLE_RATE,
+                CHANNELS,
+            ).apply {
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_BYTES)
+            }
+            created = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+            created.configure(
                 format,
                 null,
                 null,
                 MediaCodec.CONFIGURE_FLAG_ENCODE,
             )
-            it.start()
+            created.start()
             Log.i(TAG, "Opus microphone encoder started bitrate=$bitrate")
+            created
+        } catch (error: Exception) {
+            runCatching { created?.release() }
+            Log.w(TAG, "Opus microphone encoder unavailable", error)
+            null
         }
-    } catch (error: Exception) {
-        Log.w(TAG, "Opus microphone encoder unavailable", error)
-        null
     }
     private val bufferInfo = MediaCodec.BufferInfo()
     private var presentationTimeUs = 0L
